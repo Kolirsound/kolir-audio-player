@@ -23,10 +23,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 
 class PlaybackService : Service() {
 
     companion object {
+        private const val TAG = "KolirPlayback"
         const val CHANNEL_ID = "kolir_playback_channel"
         const val NOTIFICATION_ID = 7001
 
@@ -81,6 +83,7 @@ class PlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 resumeOnFocusGain = false
                 pause()
+                abandonAudioFocus()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 if (isPlaying()) {
@@ -91,13 +94,15 @@ class PlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 try {
                     mediaPlayer?.setVolume(0.25f, 0.25f)
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    Log.w(TAG, "audioFocusListener: не удалось приглушить громкость", e)
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 try {
                     mediaPlayer?.setVolume(1.0f, 1.0f)
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    Log.w(TAG, "audioFocusListener: не удалось вернуть громкость", e)
                 }
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
@@ -136,7 +141,8 @@ class PlaybackService : Service() {
         try {
             mediaSession.isActive = false
             mediaSession.release()
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "onDestroy: сбой", e)
         }
     }
 
@@ -204,7 +210,8 @@ class PlaybackService : Service() {
             if (mediaPlayer?.isPlaying == true) {
                 mediaPlayer?.pause()
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "pause: сбой", e)
         }
         updateMediaSessionState()
         updateNotification(promoteForeground = false)
@@ -217,7 +224,8 @@ class PlaybackService : Service() {
         try {
             mp.start()
             mediaSession.isActive = true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "resume: сбой", e)
         }
         updateMediaSessionState()
         updateNotification(promoteForeground = true)
@@ -230,7 +238,8 @@ class PlaybackService : Service() {
         try {
             mediaPlayer?.seekTo(positionMs.coerceAtLeast(0))
             updateMediaSessionState()
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "seekTo: сбой", e)
         }
     }
 
@@ -266,7 +275,8 @@ class PlaybackService : Service() {
         isPreparing = false
         try {
             mediaSession.isActive = false
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "stopPlaybackAndForeground: сбой", e)
         }
         updateMediaSessionState()
         stopForegroundCompat(removeNotification = true)
@@ -304,7 +314,8 @@ class PlaybackService : Service() {
                 )
                 try {
                     setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    Log.w(TAG, "startItem: сбой", e)
                 }
 
                 if (item.isStream) {
@@ -336,6 +347,9 @@ class PlaybackService : Service() {
 
                 setOnErrorListener { _, what, extra ->
                     isPreparing = false
+                    // Освобождаем плеер в состоянии ошибки: иначе следующий start() падает молча,
+                    // а togglePlayPause() пойдёт по ветке resume() вместо повторного запуска трека.
+                    releasePlayer()
                     updateMediaSessionState()
                     updateNotification(promoteForeground = false)
                     notifyError("Ошибка воспроизведения ($what/$extra)")
@@ -361,7 +375,8 @@ class PlaybackService : Service() {
             } else {
                 startService(intent)
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "ensureServiceStarted: сбой", e)
         }
     }
 
@@ -550,7 +565,8 @@ class PlaybackService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "updateNotification: startForeground отклонён, показываем без foreground", e)
                 notifyManager(notification)
             }
         } else {
@@ -563,7 +579,8 @@ class PlaybackService : Service() {
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIFICATION_ID, notification)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "notifyManager: сбой", e)
         }
     }
 
@@ -620,7 +637,8 @@ class PlaybackService : Service() {
                     AudioManager.AUDIOFOCUS_GAIN
                 ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "requestAudioFocus: сбой запроса фокуса, считаем фокус выданным", e)
             true
         }
     }
@@ -633,19 +651,25 @@ class PlaybackService : Service() {
                 @Suppress("DEPRECATION")
                 audioManager.abandonAudioFocus(audioFocusListener)
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "abandonAudioFocus: сбой", e)
         }
     }
 
     private fun registerNoisyReceiver() {
         if (isNoisyReceiverRegistered) return
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         try {
-            registerReceiver(
-                noisyReceiver,
-                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-            )
+            // На Android 13+ для динамических ресиверов нужно явно указать экспорт
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(noisyReceiver, filter)
+            }
             isNoisyReceiverRegistered = true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            // Без этого ресивера наушники не остановят воспроизведение — пишем в лог, а не молчим
+            Log.w(TAG, "Не удалось зарегистрировать ресивер ACTION_AUDIO_BECOMING_NOISY", e)
         }
     }
 
