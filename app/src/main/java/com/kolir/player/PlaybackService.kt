@@ -23,10 +23,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 
 class PlaybackService : Service() {
 
     companion object {
+        private const val TAG = "KolirPlayback"
         const val CHANNEL_ID = "kolir_playback_channel"
         const val NOTIFICATION_ID = 7001
 
@@ -643,13 +645,18 @@ class PlaybackService : Service() {
 
     private fun registerNoisyReceiver() {
         if (isNoisyReceiverRegistered) return
+        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
         try {
-            registerReceiver(
-                noisyReceiver,
-                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-            )
+            // На Android 13+ для динамических ресиверов нужно явно указать экспорт
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(noisyReceiver, filter)
+            }
             isNoisyReceiverRegistered = true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            // Без этого ресивера наушники не остановят воспроизведение — пишем в лог, а не молчим
+            Log.w(TAG, "Не удалось зарегистрировать ресивер ACTION_AUDIO_BECOMING_NOISY", e)
         }
     }
 

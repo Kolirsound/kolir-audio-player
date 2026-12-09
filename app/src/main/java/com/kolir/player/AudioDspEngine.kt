@@ -8,6 +8,7 @@ import android.media.audiofx.Visualizer
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.hypot
@@ -20,6 +21,7 @@ import kotlin.math.sqrt
 class AudioDspEngine(context: Context) {
 
     companion object {
+        private const val TAG = "KolirDsp"
         private const val PREFS_NAME = "kolir_dsp_core_prefs"
         const val BAND_COUNT = 5
         const val MIN_DB = -12f
@@ -56,8 +58,10 @@ class AudioDspEngine(context: Context) {
     private val smoothEnergy = FloatArray(BAND_COUNT) { 0f }
 
     // Границы полос анализа в Гц (BAND_COUNT + 1 значений).
-    // По умолчанию совпадают с типичными центрами эквалайзера; уточняются в updateBandEdges().
+    // Пишется на главном потоке, читается из потока Visualizer, поэтому volatile.
+    @Volatile
     private var bandEdgesHz = floatArrayOf(20f, 117f, 457f, 1809f, 7099f, 20000f)
+
     private val bandLabels = arrayOf(
         "60 Гц (Суб)",
         "230 Гц (Бас)",
@@ -105,14 +109,16 @@ class AudioDspEngine(context: Context) {
                 }
             }
             updateBandEdges(eq, bands)
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "Equalizer unavailable (нет MODIFY_AUDIO_SETTINGS или эффект не поддержан)", e)
             equalizer = null
         }
 
         // 2. Bass Boost
         try {
             bassBoost = BassBoost(0, sessionId).apply { enabled = true }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "BassBoost unavailable", e)
             bassBoost = null
         }
 
@@ -141,7 +147,8 @@ class AudioDspEngine(context: Context) {
                 dynamicsProcessing = DynamicsProcessing(0, sessionId, cfgBuilder.build()).apply {
                     enabled = antiClipEnabled
                 }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "DynamicsProcessing limiter unavailable", e)
                 dynamicsProcessing = null
             }
         }
@@ -238,6 +245,7 @@ class AudioDspEngine(context: Context) {
 
     fun releaseEffects() {
         currentSessionId = 0
+        // Ошибки освобождения безвредны (ресурс мог уже быть освобождён системой), поэтому не логируем
         try { visualizer?.enabled = false } catch (_: Throwable) {}
         try { visualizer?.release() } catch (_: Throwable) {}
         visualizer = null
@@ -281,7 +289,8 @@ class AudioDspEngine(context: Context) {
                     val targetMb = (compensatedDb * 100f).roundToInt().coerceIn(minMb, maxMb)
                     eq.setBandLevel(i.toShort(), targetMb.toShort())
                 }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "setBandLevel failed", e)
             }
         }
 
@@ -289,14 +298,16 @@ class AudioDspEngine(context: Context) {
             try {
                 val safeStrength = if (antiClipEnabled) min(bassStrength, 920) else bassStrength
                 bb.setStrength(safeStrength.coerceIn(0, 1000).toShort())
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "BassBoost.setStrength failed", e)
             }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 dynamicsProcessing?.enabled = antiClipEnabled
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "DynamicsProcessing.enabled failed", e)
             }
         }
     }
@@ -329,11 +340,13 @@ class AudioDspEngine(context: Context) {
                 enabled = true
             }
             visualizer = vis
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "Visualizer unavailable", e)
             visualizer = null
         }
     }
 
+    // Вызывается из фонового потока Visualizer. Здесь только чистые вычисления без общего изменяемого состояния.
     private fun processFftFrame(fft: ByteArray, samplingRate: Int) {
         val bins = fft.size / 2
         if (bins < 32) return
@@ -353,16 +366,13 @@ class AudioDspEngine(context: Context) {
             val avg = sum / (endBin - startBin)
             visualBars[bar] = (ln(1f + avg) / 4.8f).coerceIn(0f, 1f)
         }
-        onSpectrumUpdated?.invoke(visualBars)
 
-        if (!aiEqEnabled) return
-
-        var totalEnergy = 0f
+        // Полуинтервалы [from, to) по частотным границам полос; бин 0 (DC) пропускаем
+        val edges = bandEdgesHz
         val frameEnergy = FloatArray(BAND_COUNT)
         for (z in 0 until BAND_COUNT) {
-            // Полуинтервал [from, to) по частотным границам полосы; бин 0 (DC) пропускаем
-            val from = max(1, ceil(bandEdgesHz[z] / binHz).toInt())
-            val to = min(bins, max(from + 1, ceil(bandEdgesHz[z + 1] / binHz).toInt()))
+            val from = max(1, ceil(edges[z] / binHz).toInt())
+            val to = min(bins, max(from + 1, ceil(edges[z + 1] / binHz).toInt()))
             var sum = 0f
             for (k in from until to) {
                 val re = fft[2 * k].toFloat()
@@ -370,11 +380,19 @@ class AudioDspEngine(context: Context) {
                 sum += hypot(re, im)
             }
             val count = max(1, to - from)
-            val level = (ln(1f + sum / count) / 4.5f).coerceIn(0f, 1f)
-            frameEnergy[z] = level
-            totalEnergy += level
+            frameEnergy[z] = (ln(1f + sum / count) / 4.5f).coerceIn(0f, 1f)
         }
 
+        // Всё, что меняет состояние движка, выполняем на главном потоке
+        mainHandler.post { onFftFrameOnMainThread(visualBars, frameEnergy) }
+    }
+
+    private fun onFftFrameOnMainThread(visualBars: FloatArray, frameEnergy: FloatArray) {
+        onSpectrumUpdated?.invoke(visualBars)
+
+        if (!aiEqEnabled) return
+
+        val totalEnergy = frameEnergy.sum()
         if (totalEnergy < 0.35f) return
 
         val emaAlpha = 0.045f
@@ -401,11 +419,8 @@ class AudioDspEngine(context: Context) {
             aiBandsDb[i] = (aiBandsDb[i] + delta).coerceIn(MIN_DB, MAX_DB)
         }
 
-        mainHandler.post {
-            if (!aiEqEnabled) return@post
-            applyAllEffects()
-            notifyStateChanged()
-        }
+        applyAllEffects()
+        notifyStateChanged()
     }
 
     private fun notifyStateChanged() {
