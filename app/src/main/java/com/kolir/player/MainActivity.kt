@@ -232,9 +232,21 @@ class MainActivity : Activity(), PlaybackService.Listener {
         streamAdapter.setPlayingUri(item?.uri)
     }
 
+    // Флаг updatingUiProgrammatically не должен застревать: если синхронизация упадёт,
+    // все ручные слайдеры и переключатели перестанут реагировать на пользователя.
     private fun syncDspUiFromEngine() {
         val engine = playbackService?.dspEngine ?: return
         updatingUiProgrammatically = true
+        try {
+            syncDspUiBody(engine)
+        } catch (e: Throwable) {
+            Log.e(TAG, "syncDspUiFromEngine: сбой синхронизации UI", e)
+        } finally {
+            updatingUiProgrammatically = false
+        }
+    }
+
+    private fun syncDspUiBody(engine: AudioDspEngine) {
 
         aiSwitch.isChecked = engine.aiEqEnabled
         limiterSwitch.isChecked = engine.antiClipEnabled
@@ -261,7 +273,6 @@ class MainActivity : Activity(), PlaybackService.Listener {
         }
 
         dspStatusView.text = engine.getStatusSummary()
-        updatingUiProgrammatically = false
     }
 
     private fun buildPresetButtonsIfNeeded(engine: AudioDspEngine) {
@@ -1045,8 +1056,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 tag = Triple(titleTv, artistTv, durTv)
             }
 
-            @Suppress("UNCHECKED_CAST")
-            val (titleTv, artistTv, durTv) = row.tag as Triple<TextView, TextView, TextView>
+            val tagged = row.tag as Triple<TextView, TextView, TextView>
+            val (titleTv, artistTv, durTv) = tagged
             titleTv.text = if (isCurrent) "▶ ${item.title}" else item.title
             titleTv.setTextColor(if (isCurrent) Color.parseColor("#00F0FF") else Color.WHITE)
             artistTv.text = item.artist
