@@ -264,6 +264,12 @@ class AudioDspEngine(context: Context) {
 
     private fun applyAllEffects() {
         val activeBands = if (aiEqEnabled) aiBandsDb else userBandsDb
+        Log.d(
+            TAG,
+            "apply: ai=$aiEqEnabled eq=${equalizer != null} bass=${bassBoost != null} " +
+                "dp=${dynamicsProcessing != null} bands=${activeBands.joinToString { String.format(Locale.US, "%.1f", it) }} " +
+                "bass=$bassStrength limiter=$antiClipEnabled"
+        )
 
         var maxBand = 0f
         for (db in activeBands) {
