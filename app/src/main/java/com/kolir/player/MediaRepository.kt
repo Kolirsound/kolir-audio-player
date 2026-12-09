@@ -6,6 +6,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -18,6 +19,7 @@ import org.json.JSONObject
 class MediaRepository(context: Context) {
 
     companion object {
+        private const val TAG = "KolirLibrary"
         private const val PREFS_NAME = "kolir_library_prefs"
         private const val KEY_STREAMS = "streams_json"
         private const val STREAM_ARTIST = "Онлайн-поток"
@@ -38,8 +40,9 @@ class MediaRepository(context: Context) {
                 val o = arr.getJSONObject(i)
                 streamItem(o.getLong("id"), o.getString("title"), o.getString("url"))
             }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
             // Повреждённый JSON не должен ронять приложение: просто начинаем с пустого списка
+            Log.w(TAG, "loadStreams: повреждённые данные потоков", e)
             emptyList()
         }
     }
@@ -160,7 +163,8 @@ class MediaRepository(context: Context) {
             appContext.contentResolver
                 .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
                 ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "queryDisplayName: нет имени файла", e)
             null
         }
     }
@@ -170,12 +174,14 @@ class MediaRepository(context: Context) {
         return try {
             retriever.setDataSource(appContext, uri)
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            Log.w(TAG, "readDurationMs: не удалось прочитать длительность", e)
             0
         } finally {
             try {
                 retriever.release()
             } catch (_: Throwable) {
+                // Освобождение ресурса: сбой безвреден
             }
         }
     }

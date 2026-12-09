@@ -26,6 +26,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -48,6 +49,7 @@ import kotlin.math.roundToInt
 class MainActivity : Activity(), PlaybackService.Listener {
 
     companion object {
+        private const val TAG = "KolirUi"
         private const val REQ_AUDIO_FILE = 1001
         private const val REQ_PERMISSIONS = 1002
         private const val PERM_READ_MEDIA_AUDIO = "android.permission.READ_MEDIA_AUDIO"
@@ -178,7 +180,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
         if (isServiceBound) {
             try {
                 unbindService(serviceConnection)
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "onDestroy: сбой", e)
             }
             isServiceBound = false
         }
@@ -976,7 +979,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                Log.w(TAG, "onActivityResult: сбой", e)
             }
             val item = mediaRepository.createLocalItemFromUri(uri)
             playbackService?.playSingle(item)
