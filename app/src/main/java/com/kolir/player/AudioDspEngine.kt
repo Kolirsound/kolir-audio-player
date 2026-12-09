@@ -1,8 +1,6 @@
 package com.kolir.player
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -11,11 +9,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class AudioDspEngine(context: Context) {
 
@@ -54,6 +54,10 @@ class AudioDspEngine(context: Context) {
     private val userBandsDb = FloatArray(BAND_COUNT) { 0f }
     private val aiBandsDb = FloatArray(BAND_COUNT) { 0f }
     private val smoothEnergy = FloatArray(BAND_COUNT) { 0f }
+
+    // Границы полос анализа в Гц (BAND_COUNT + 1 значений).
+    // По умолчанию совпадают с типичными центрами эквалайзера; уточняются в updateBandEdges().
+    private var bandEdgesHz = floatArrayOf(20f, 117f, 457f, 1809f, 7099f, 20000f)
     private val bandLabels = arrayOf(
         "60 Гц (Суб)",
         "230 Гц (Бас)",
@@ -100,6 +104,7 @@ class AudioDspEngine(context: Context) {
                     "$freqHz Гц"
                 }
             }
+            updateBandEdges(eq, bands)
         } catch (_: Throwable) {
             equalizer = null
         }
@@ -296,8 +301,20 @@ class AudioDspEngine(context: Context) {
         }
     }
 
+    // Границы полос — геометрические середины между центрами эквалайзера,
+    // чтобы подписи полос и зоны анализа совпадали на любом устройстве.
+    private fun updateBandEdges(eq: Equalizer, bands: Int) {
+        if (bands != BAND_COUNT) return
+        val centers = FloatArray(bands) { eq.getCenterFreq(it.toShort()) / 1000f }
+        val edges = FloatArray(BAND_COUNT + 1)
+        edges[0] = 20f
+        edges[BAND_COUNT] = 20000f
+        for (i in 1 until BAND_COUNT) edges[i] = sqrt(centers[i - 1] * centers[i])
+        bandEdgesHz = edges
+    }
+
+    // Визуализатор не требует RECORD_AUDIO: захват FFT не пишет звук с микрофона.
     private fun attachVisualizer(sessionId: Int) {
-        if (!hasRecordAudioPermission()) return
         try {
             val sizeRange = Visualizer.getCaptureSizeRange()
             val captureSize = min(1024, sizeRange[1])
@@ -306,7 +323,7 @@ class AudioDspEngine(context: Context) {
                 setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
                     override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) {}
                     override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                        if (fft != null) processFftFrame(fft)
+                        if (fft != null) processFftFrame(fft, samplingRate)
                     }
                 }, Visualizer.getMaxCaptureRate() / 2, false, true)
                 enabled = true
@@ -317,9 +334,11 @@ class AudioDspEngine(context: Context) {
         }
     }
 
-    private fun processFftFrame(fft: ByteArray) {
+    private fun processFftFrame(fft: ByteArray, samplingRate: Int) {
         val bins = fft.size / 2
         if (bins < 32) return
+        // Visualizer отдаёт bins комплексных бинов на диапазон 0..samplingRate/2
+        val binHz = samplingRate / 2f / bins
 
         val visualBars = FloatArray(SPECTRUM_BARS)
         for (bar in 0 until SPECTRUM_BARS) {
@@ -338,26 +357,20 @@ class AudioDspEngine(context: Context) {
 
         if (!aiEqEnabled) return
 
-        val zones = arrayOf(
-            1 to 4,
-            4 to 12,
-            12 to 36,
-            36 to 96,
-            96 to min(220, bins)
-        )
-
         var totalEnergy = 0f
         val frameEnergy = FloatArray(BAND_COUNT)
         for (z in 0 until BAND_COUNT) {
-            val from = zones[z].first
-            val to = max(from + 1, zones[z].second)
+            // Полуинтервал [from, to) по частотным границам полосы; бин 0 (DC) пропускаем
+            val from = max(1, ceil(bandEdgesHz[z] / binHz).toInt())
+            val to = min(bins, max(from + 1, ceil(bandEdgesHz[z + 1] / binHz).toInt()))
             var sum = 0f
-            for (k in from until min(to, bins)) {
+            for (k in from until to) {
                 val re = fft[2 * k].toFloat()
                 val im = fft[2 * k + 1].toFloat()
                 sum += hypot(re, im)
             }
-            val level = (ln(1f + sum / (to - from)) / 4.5f).coerceIn(0f, 1f)
+            val count = max(1, to - from)
+            val level = (ln(1f + sum / count) / 4.5f).coerceIn(0f, 1f)
             frameEnergy[z] = level
             totalEnergy += level
         }
@@ -393,11 +406,6 @@ class AudioDspEngine(context: Context) {
             applyAllEffects()
             notifyStateChanged()
         }
-    }
-
-    private fun hasRecordAudioPermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        return appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun notifyStateChanged() {

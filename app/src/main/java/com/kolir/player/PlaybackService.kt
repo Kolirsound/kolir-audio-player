@@ -81,6 +81,7 @@ class PlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 resumeOnFocusGain = false
                 pause()
+                abandonAudioFocus()
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 if (isPlaying()) {
@@ -336,6 +337,9 @@ class PlaybackService : Service() {
 
                 setOnErrorListener { _, what, extra ->
                     isPreparing = false
+                    // Освобождаем плеер в состоянии ошибки: иначе следующий start() падает молча,
+                    // а togglePlayPause() пойдёт по ветке resume() вместо повторного запуска трека.
+                    releasePlayer()
                     updateMediaSessionState()
                     updateNotification(promoteForeground = false)
                     notifyError("Ошибка воспроизведения ($what/$extra)")

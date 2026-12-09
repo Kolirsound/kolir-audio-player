@@ -1080,9 +1080,6 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun requestNeededPermissions() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val toRequest = mutableListOf<String>()
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            toRequest.add(Manifest.permission.RECORD_AUDIO)
-        }
         if (!hasStoragePermission()) {
             toRequest.add(storagePermissionName())
         }
