@@ -1045,8 +1045,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 tag = Triple(titleTv, artistTv, durTv)
             }
 
-            @Suppress("UNCHECKED_CAST")
-            val (titleTv, artistTv, durTv) = row.tag as Triple<TextView, TextView, TextView>
+            val tagged = row.tag as Triple<TextView, TextView, TextView>
+            val (titleTv, artistTv, durTv) = tagged
             titleTv.text = if (isCurrent) "▶ ${item.title}" else item.title
             titleTv.setTextColor(if (isCurrent) Color.parseColor("#00F0FF") else Color.WHITE)
             artistTv.text = item.artist
