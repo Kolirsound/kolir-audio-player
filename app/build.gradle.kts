@@ -11,8 +11,21 @@ android {
         applicationId = "com.kolir.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
+        // В CI номер версии растёт с каждой сборкой, поэтому новый APK всегда ставится поверх старого
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0) + 100
         versionName = "1.2"
+    }
+
+    signingConfigs {
+        // Постоянный ключ отладочной подписи: раньше каждая сборка в CI получала новый ключ,
+        // и Android отказывался ставить её поверх уже установленной («приложение не установлено»).
+        // Ключ только для тестовых сборок; для Google Play нужен отдельный ключ релиза.
+        getByName("debug") {
+            storeFile = file("kolir-debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     buildTypes {
