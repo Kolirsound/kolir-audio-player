@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -23,6 +25,9 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.text.Editable
+import android.util.Size
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -35,6 +40,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -42,7 +48,10 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -73,6 +82,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private lateinit var tabPlayerBtn: Button
     private lateinit var tabTracksBtn: Button
     private lateinit var tabRadioBtn: Button
+    private lateinit var tabPlaylistsBtn: Button
+    private lateinit var playlistsTabContainer: LinearLayout
     private lateinit var playerTabContainer: ScrollView
     private lateinit var tracksTabContainer: LinearLayout
     private lateinit var radioTabContainer: LinearLayout
@@ -101,6 +112,35 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private lateinit var trackAdapter: MediaListAdapter
     private lateinit var streamAdapter: MediaListAdapter
     private lateinit var radioStatusView: TextView
+
+    // UI: Обложка и управление очередью
+    private lateinit var coverView: ImageView
+    private lateinit var favoriteBtn: Button
+    private lateinit var shuffleBtn: Button
+    private lateinit var repeatBtn: Button
+    private var coverKey: String? = null
+    private val ioExecutor = Executors.newFixedThreadPool(2)
+
+    // Плейлисты
+    private var playlists: Playlists = Playlists.empty()
+    private var openPlaylistId: String? = null
+    private lateinit var playlistsHeaderView: TextView
+    private lateinit var playlistsBackBtn: Button
+    private lateinit var playlistsActionBtn: Button
+    private lateinit var playlistsListView: ListView
+    private lateinit var playlistAdapter: PlaylistListAdapter
+    private lateinit var playlistTracksAdapter: MediaListAdapter
+
+    // Каталог радио
+    private val radioCatalog = RadioCatalog()
+    private var catalogStations: List<RadioStation> = emptyList()
+    private var catalogRequestId = 0
+    private lateinit var myStreamsSection: LinearLayout
+    private lateinit var catalogSection: LinearLayout
+    private lateinit var radioMyBtn: Button
+    private lateinit var radioCatalogBtn: Button
+    private lateinit var catalogStatusView: TextView
+    private lateinit var catalogAdapter: MediaListAdapter
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val progressTicker = object : Runnable {
@@ -161,6 +201,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         super.onCreate(savedInstanceState)
         mediaRepository = MediaRepository(this)
         streams = mediaRepository.loadStreams()
+        playlists = mediaRepository.loadPlaylists()
 
         setContentView(buildUi())
         switchTab(0)
@@ -171,12 +212,14 @@ class MainActivity : Activity(), PlaybackService.Listener {
             loadDeviceTracks()
         }
         updateRadioUi()
+        updatePlaylistsUi()
         uiHandler.post(progressTicker)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacks(progressTicker)
+        ioExecutor.shutdownNow()
         playbackService?.let { service ->
             service.setListener(null)
             service.dspEngine.onSpectrumUpdated = null
@@ -220,7 +263,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
             timeTotalView.text = "0:00"
             progressBar.progress = 0
             spectrumView.decayToZero()
+            showCover(null)
         } else {
+            showCover(item)
             trackTitleView.text = item.title
             trackArtistView.text = if (item.isStream) "🔴 LIVE • ${item.artist}" else item.artist
             playPauseBtn.text = when {
@@ -236,6 +281,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
 
         trackAdapter.setPlayingUri(item?.uri)
         streamAdapter.setPlayingUri(item?.uri)
+        catalogAdapter.setPlayingUri(item?.uri)
+        playlistTracksAdapter.setPlayingUri(item?.uri)
+        updateQueueControls()
     }
 
     // Флаг updatingUiProgrammatically не должен застревать: если синхронизация упадёт,
@@ -352,14 +400,14 @@ class MainActivity : Activity(), PlaybackService.Listener {
         }
         tabPlayerBtn = Button(this).apply {
             text = "ПЛЕЕР"
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(4) }
             setOnClickListener { switchTab(0) }
         }
         tabTracksBtn = Button(this).apply {
             text = "ТРЕКИ (0)"
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply {
                 leftMargin = dp(4)
@@ -370,15 +418,26 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 if (allTracks.isEmpty() && hasStoragePermission()) loadDeviceTracks()
             }
         }
+        tabPlaylistsBtn = Button(this).apply {
+            text = "ПЛЕЙЛИСТЫ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, dp(40), 1.2f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            }
+            setOnClickListener { switchTab(3) }
+        }
         tabRadioBtn = Button(this).apply {
             text = "РАДИО (${streams.size})"
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f).apply { leftMargin = dp(4) }
             setOnClickListener { switchTab(2) }
         }
         tabsRow.addView(tabPlayerBtn)
         tabsRow.addView(tabTracksBtn)
+        tabsRow.addView(tabPlaylistsBtn)
         tabsRow.addView(tabRadioBtn)
         topBar.addView(tabsRow)
         mainRoot.addView(topBar)
@@ -394,10 +453,12 @@ class MainActivity : Activity(), PlaybackService.Listener {
         playerTabContainer = buildPlayerTab()
         tracksTabContainer = buildTracksTab()
         radioTabContainer = buildRadioTab()
+        playlistsTabContainer = buildPlaylistsTab()
 
         contentHost.addView(playerTabContainer)
         contentHost.addView(tracksTabContainer)
         contentHost.addView(radioTabContainer)
+        contentHost.addView(playlistsTabContainer)
         mainRoot.addView(contentHost)
 
         return mainRoot
@@ -433,6 +494,18 @@ class MainActivity : Activity(), PlaybackService.Listener {
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = cardDrawable("#141724", "#222A42", 16)
         }
+
+        coverView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+            background = cardDrawable("#0E111C", "#273152", 14)
+            clipToOutline = true
+            contentDescription = "Обложка"
+        }
+        playerCard.addView(coverView)
 
         trackTitleView = TextView(this).apply {
             text = "Выберите трек или радиопоток"
@@ -536,6 +609,37 @@ class MainActivity : Activity(), PlaybackService.Listener {
         transportRow.addView(playPauseBtn)
         transportRow.addView(nextBtn)
         playerCard.addView(transportRow)
+
+        // Избранное, перемешивание, повтор, очередь
+        val queueRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        fun smallBtn(label: String, desc: String, onClick: () -> Unit) = Button(this).apply {
+            text = label
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8D2EC"))
+            background = pillDrawable("#1B2033", "#2D3654", 10)
+            contentDescription = desc
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                leftMargin = dp(3)
+                rightMargin = dp(3)
+            }
+            setOnClickListener { onClick() }
+        }
+        favoriteBtn = smallBtn("♡", "В избранное") { toggleFavoriteCurrent() }
+        shuffleBtn = smallBtn("ПЕРЕМЕШ.", "Перемешивание") { playbackService?.toggleShuffle(); updateQueueControls() }
+        repeatBtn = smallBtn("ПОВТОР ВСЁ", "Режим повтора") { playbackService?.cycleRepeatMode(); updateQueueControls() }
+        val queueBtn = smallBtn("ОЧЕРЕДЬ", "Показать очередь") { showQueueDialog() }
+        queueRow.addView(favoriteBtn)
+        queueRow.addView(shuffleBtn)
+        queueRow.addView(repeatBtn)
+        queueRow.addView(queueBtn)
+        playerCard.addView(queueRow)
 
         // Вспомогательные кнопки: ручной файл + полный стоп фона
         val utilityRow = LinearLayout(this).apply {
@@ -796,6 +900,10 @@ class MainActivity : Activity(), PlaybackService.Listener {
                     switchTab(0)
                 }
             }
+            setOnItemLongClickListener { _, _, position, _ ->
+                filteredTracks.getOrNull(position)?.let { showTrackActions(it) }
+                true
+            }
         }
         container.addView(listView)
         return container
@@ -804,10 +912,49 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun buildRadioTab(): LinearLayout {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val switchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(14), dp(10), dp(14), 0)
+        }
+        radioMyBtn = Button(this).apply {
+            text = "МОИ ПОТОКИ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) }
+            setOnClickListener { showRadioSection(catalog = false) }
+        }
+        radioCatalogBtn = Button(this).apply {
+            text = "КАТАЛОГ СТАНЦИЙ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) }
+            setOnClickListener { showRadioSection(catalog = true) }
+        }
+        switchRow.addView(radioMyBtn)
+        switchRow.addView(radioCatalogBtn)
+        container.addView(switchRow)
+
+        myStreamsSection = buildMyStreamsSection()
+        catalogSection = buildCatalogSection()
+        container.addView(myStreamsSection)
+        container.addView(catalogSection)
+        showRadioSection(catalog = false)
+        return container
+    }
+
+    private fun buildMyStreamsSection(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
             )
         }
 
@@ -917,12 +1064,524 @@ class MainActivity : Activity(), PlaybackService.Listener {
         return container
     }
 
+    // ==================== КАТАЛОГ РАДИО ====================
+
+    private fun buildCatalogSection(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val input = EditText(this).apply {
+            hint = "Станция, город или стиль..."
+            setHintTextColor(Color.parseColor("#6D7896"))
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = cardDrawable("#141724", "#273152", 12)
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(8) }
+        }
+        val searchBtn = Button(this).apply {
+            text = "НАЙТИ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#0A0B10"))
+            background = pillDrawable("#00F0FF", "#00F0FF", 12)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44))
+            setPadding(dp(12), 0, dp(12), 0)
+        }
+        val doSearch = {
+            hideKeyboard(input)
+            loadCatalog("«${input.text.toString().trim()}»") { radioCatalog.search(input.text.toString()) }
+        }
+        searchBtn.setOnClickListener { doSearch() }
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                doSearch()
+                true
+            } else {
+                false
+            }
+        }
+        searchRow.addView(input)
+        searchRow.addView(searchBtn)
+        container.addView(searchRow)
+
+        // Быстрые жанры для клубной аудитории
+        val genreScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val genreRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("house", "deep house", "techno", "trance", "drum and bass", "lounge", "chillout", "ethnic", "dance").forEach { tag ->
+            genreRow.addView(Button(this).apply {
+                text = tag.uppercase(Locale.ROOT)
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#C8D2EC"))
+                background = pillDrawable("#1B2033", "#2D3654", 12)
+                setPadding(dp(12), 0, dp(12), 0)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                    rightMargin = dp(6)
+                }
+                setOnClickListener { loadCatalog(tag) { radioCatalog.byTag(tag) } }
+            })
+        }
+        genreScroll.addView(genreRow)
+        container.addView(genreScroll)
+
+        catalogStatusView = TextView(this).apply {
+            text = "Открытый каталог radio-browser.info. Нажмите жанр или найдите станцию."
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A94B0"))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        container.addView(catalogStatusView)
+
+        catalogAdapter = MediaListAdapter()
+        container.addView(ListView(this).apply {
+            divider = null
+            dividerHeight = dp(6)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            adapter = catalogAdapter
+            setOnItemClickListener { _, _, position, _ ->
+                val items = catalogStations.map { it.toMediaItem() }
+                if (position in items.indices) {
+                    playbackService?.playQueue(items, position)
+                    switchTab(0)
+                }
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                catalogStations.getOrNull(position)?.let { station ->
+                    streams = mediaRepository.addStream(station.name, station.streamUrl, station.faviconUrl)
+                    updateRadioUi()
+                    Toast.makeText(this@MainActivity, "«${station.name}» сохранена в мои потоки", Toast.LENGTH_SHORT).show()
+                }
+                true
+            }
+        })
+        return container
+    }
+
+    private fun showRadioSection(catalog: Boolean) {
+        myStreamsSection.visibility = if (catalog) View.GONE else View.VISIBLE
+        catalogSection.visibility = if (catalog) View.VISIBLE else View.GONE
+        listOf(radioMyBtn to !catalog, radioCatalogBtn to catalog).forEach { (btn, active) ->
+            btn.setTextColor(Color.parseColor(if (active) "#0A0B10" else "#C8D2EC"))
+            btn.background = if (active) pillDrawable("#FF2A85", "#FF2A85", 10) else pillDrawable("#1B2033", "#2D3654", 10)
+        }
+        if (catalog && catalogStations.isEmpty()) {
+            loadCatalog("популярное") { radioCatalog.search("") }
+        }
+    }
+
+    /** Запрос к каталогу в фоне; устаревшие ответы (если пользователь уже искал другое) отбрасываются. */
+    private fun loadCatalog(label: String, block: () -> List<RadioStation>) {
+        val requestId = ++catalogRequestId
+        catalogStatusView.text = "Ищем станции: $label..."
+        ioExecutor.execute {
+            val result = runCatching(block)
+            uiHandler.post {
+                if (requestId != catalogRequestId || isDestroyed) return@post
+                result.onSuccess { stations ->
+                    catalogStations = stations
+                    catalogAdapter.submitList(stations.map { it.toMediaItem() })
+                    catalogStatusView.text = if (stations.isEmpty()) {
+                        "Ничего не найдено: $label"
+                    } else {
+                        "Найдено ${stations.size} • нажмите — слушать, долгое нажатие — сохранить"
+                    }
+                }.onFailure {
+                    Log.w(TAG, "loadCatalog: каталог недоступен", it)
+                    catalogStatusView.text = "Каталог недоступен. Проверьте интернет и попробуйте ещё раз."
+                }
+            }
+        }
+    }
+
+    private fun hideKeyboard(view: View) {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    // ==================== ПЛЕЙЛИСТЫ ====================
+
+    private fun buildPlaylistsTab(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        playlistsBackBtn = Button(this).apply {
+            text = "←"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = pillDrawable("#1B2033", "#2D3654", 10)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(40)).apply { rightMargin = dp(8) }
+            contentDescription = "Назад к плейлистам"
+            setOnClickListener { openPlaylist(null) }
+        }
+        playlistsHeaderView = TextView(this).apply {
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        playlistsActionBtn = Button(this).apply {
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#0A0B10"))
+            background = pillDrawable("#00F0FF", "#00F0FF", 12)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40))
+            setOnClickListener {
+                val openId = openPlaylistId
+                if (openId == null) {
+                    promptText("Новый плейлист", "", "Создать") { name ->
+                        updatePlaylists(playlists.create("pl_${System.currentTimeMillis()}", name))
+                    }
+                } else {
+                    val items = playlists.byId(openId)?.items.orEmpty()
+                    if (items.isEmpty()) {
+                        Toast.makeText(this@MainActivity, "Плейлист пуст", Toast.LENGTH_SHORT).show()
+                    } else {
+                        playbackService?.playQueue(items, 0)
+                        switchTab(0)
+                    }
+                }
+            }
+        }
+        header.addView(playlistsBackBtn)
+        header.addView(playlistsHeaderView)
+        header.addView(playlistsActionBtn)
+        container.addView(header)
+
+        val hint = TextView(this).apply {
+            text = "Долгое нажатие на трек во вкладке ТРЕКИ — добавить в плейлист"
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A94B0"))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        container.addView(hint)
+
+        playlistAdapter = PlaylistListAdapter()
+        playlistTracksAdapter = MediaListAdapter()
+        playlistsListView = ListView(this).apply {
+            divider = null
+            dividerHeight = dp(6)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            setOnItemClickListener { _, _, position, _ ->
+                val openId = openPlaylistId
+                if (openId == null) {
+                    playlists.all.getOrNull(position)?.let { openPlaylist(it.id) }
+                } else {
+                    val items = playlists.byId(openId)?.items.orEmpty()
+                    if (position in items.indices) {
+                        playbackService?.playQueue(items, position)
+                        switchTab(0)
+                    }
+                }
+            }
+            setOnItemLongClickListener { _, _, position, _ ->
+                val openId = openPlaylistId
+                if (openId == null) {
+                    playlists.all.getOrNull(position)?.let { showPlaylistActions(it) }
+                } else {
+                    playlists.byId(openId)?.items?.getOrNull(position)?.let { item ->
+                        showPlaylistTrackActions(openId, item, position)
+                    }
+                }
+                true
+            }
+        }
+        container.addView(playlistsListView)
+        return container
+    }
+
+    private fun openPlaylist(id: String?) {
+        openPlaylistId = id?.takeIf { playlists.byId(it) != null }
+        updatePlaylistsUi()
+    }
+
+    private fun updatePlaylists(next: Playlists) {
+        playlists = next
+        mediaRepository.savePlaylists(next)
+        updatePlaylistsUi()
+        updateQueueControls()
+    }
+
+    private fun updatePlaylistsUi() {
+        val open = openPlaylistId?.let { playlists.byId(it) }
+        if (open == null) {
+            openPlaylistId = null
+            playlistsBackBtn.visibility = View.GONE
+            playlistsHeaderView.text = "Плейлисты (${playlists.all.size})"
+            playlistsActionBtn.text = "+ НОВЫЙ"
+            playlistAdapter.submit(playlists.all)
+            if (playlistsListView.adapter !== playlistAdapter) playlistsListView.adapter = playlistAdapter
+        } else {
+            playlistsBackBtn.visibility = View.VISIBLE
+            playlistsHeaderView.text = "${open.name} • ${open.items.size}"
+            playlistsActionBtn.text = "▶ ИГРАТЬ"
+            playlistTracksAdapter.submitList(open.items)
+            if (playlistsListView.adapter !== playlistTracksAdapter) playlistsListView.adapter = playlistTracksAdapter
+        }
+    }
+
+    private fun showPlaylistActions(p: Playlist) {
+        val actions = mutableListOf("Играть", "Перемешать и играть")
+        if (!p.isFavorites) actions += listOf("Переименовать", "Удалить")
+        AlertDialog.Builder(this)
+            .setTitle(p.name)
+            .setItems(actions.toTypedArray()) { _, which ->
+                when (actions[which]) {
+                    "Играть" -> playPlaylist(p, shuffle = false)
+                    "Перемешать и играть" -> playPlaylist(p, shuffle = true)
+                    "Переименовать" -> promptText("Название плейлиста", p.name, "Сохранить") { name ->
+                        updatePlaylists(playlists.rename(p.id, name))
+                    }
+                    "Удалить" -> AlertDialog.Builder(this)
+                        .setTitle("Удалить «${p.name}»?")
+                        .setPositiveButton("Удалить") { _, _ -> updatePlaylists(playlists.delete(p.id)) }
+                        .setNegativeButton("Отмена", null)
+                        .show()
+                }
+            }
+            .show()
+    }
+
+    private fun playPlaylist(p: Playlist, shuffle: Boolean) {
+        if (p.items.isEmpty()) {
+            Toast.makeText(this, "Плейлист пуст", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val service = playbackService ?: return
+        val items = if (shuffle) p.items.shuffled() else p.items
+        service.playQueue(items, 0)
+        switchTab(0)
+    }
+
+    private fun showPlaylistTrackActions(playlistId: String, item: MediaItem, position: Int) {
+        val actions = arrayOf("Играть следующим", "Выше", "Ниже", "Убрать из плейлиста")
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> playbackService?.playNextInQueue(item)
+                    1 -> updatePlaylists(playlists.move(playlistId, position, position - 1))
+                    2 -> updatePlaylists(playlists.move(playlistId, position, position + 1))
+                    3 -> updatePlaylists(playlists.removeItem(playlistId, item.key))
+                }
+            }
+            .show()
+    }
+
+    /** Действия с треком: избранное, плейлисты, очередь. */
+    private fun showTrackActions(item: MediaItem) {
+        val favLabel = if (playlists.isFavorite(item)) "Убрать из избранного" else "В избранное ♥"
+        val actions = arrayOf(favLabel, "Добавить в плейлист...", "Играть следующим", "В конец очереди")
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> updatePlaylists(playlists.toggleFavorite(item))
+                    1 -> choosePlaylistFor(item)
+                    2 -> playbackService?.playNextInQueue(item)
+                    3 -> playbackService?.addToQueue(item)
+                }
+            }
+            .show()
+    }
+
+    private fun choosePlaylistFor(item: MediaItem) {
+        val names = playlists.all.map { it.name } + "+ Новый плейлист"
+        AlertDialog.Builder(this)
+            .setTitle("Добавить в плейлист")
+            .setItems(names.toTypedArray()) { _, which ->
+                if (which < playlists.all.size) {
+                    val p = playlists.all[which]
+                    updatePlaylists(playlists.addItem(p.id, item))
+                    Toast.makeText(this, "Добавлено в «${p.name}»", Toast.LENGTH_SHORT).show()
+                } else {
+                    promptText("Новый плейлист", "", "Создать") { name ->
+                        val id = "pl_${System.currentTimeMillis()}"
+                        updatePlaylists(playlists.create(id, name).addItem(id, item))
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun promptText(title: String, initial: String, okLabel: String, onOk: (String) -> Unit) {
+        val input = EditText(this).apply {
+            setText(initial)
+            isSingleLine = true
+            setSelection(text.length)
+        }
+        val frame = FrameLayout(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(frame)
+            .setPositiveButton(okLabel) { _, _ -> onOk(input.text.toString()) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    // ==================== ОЧЕРЕДЬ, ИЗБРАННОЕ, ОБЛОЖКА ====================
+
+    private fun toggleFavoriteCurrent() {
+        val item = playbackService?.currentItem ?: return
+        updatePlaylists(playlists.toggleFavorite(item))
+    }
+
+    private fun updateQueueControls() {
+        if (!::favoriteBtn.isInitialized) return
+        val service = playbackService
+        val item = service?.currentItem
+        val fav = item != null && playlists.isFavorite(item)
+        favoriteBtn.text = if (fav) "♥" else "♡"
+        favoriteBtn.setTextColor(Color.parseColor(if (fav) "#FF2A85" else "#C8D2EC"))
+        val shuffle = service?.shuffleEnabled == true
+        shuffleBtn.setTextColor(Color.parseColor(if (shuffle) "#00F0FF" else "#C8D2EC"))
+        shuffleBtn.background = pillDrawable("#1B2033", if (shuffle) "#00F0FF" else "#2D3654", 10)
+        repeatBtn.text = when (service?.repeatMode) {
+            androidx.media3.common.Player.REPEAT_MODE_ONE -> "ПОВТОР 1"
+            androidx.media3.common.Player.REPEAT_MODE_OFF -> "БЕЗ ПОВТОРА"
+            else -> "ПОВТОР ВСЁ"
+        }
+    }
+
+    private fun showQueueDialog() {
+        val service = playbackService ?: return
+        val items = service.queueItems()
+        if (items.isEmpty()) {
+            Toast.makeText(this, "Очередь пуста", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val current = service.currentIndex
+        val labels = items.mapIndexed { i, it ->
+            (if (i == current) "▶ " else "${i + 1}. ") + it.title + if (it.artist.isNotBlank()) " — ${it.artist}" else ""
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Очередь (${items.size})")
+            .setItems(labels.toTypedArray()) { _, which -> service.playQueueIndex(which) }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    private fun showCover(item: MediaItem?) {
+        val key = item?.let { it.artUriString ?: it.uriString }
+        if (key == coverKey) return
+        coverKey = key
+        coverView.setImageBitmap(null)
+        if (item == null) return
+        val size = dp(168)
+        ioExecutor.execute {
+            val bmp = runCatching { loadCoverBitmap(item, size) }.getOrNull()
+            uiHandler.post {
+                if (coverKey == key && !isDestroyed) coverView.setImageBitmap(bmp)
+            }
+        }
+    }
+
+    /** Обложка трека из MediaStore (Android 10+ — системная миниатюра) или логотип станции по ссылке. */
+    private fun loadCoverBitmap(item: MediaItem, size: Int): Bitmap? {
+        if (!item.isStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            item.uriString.startsWith("content://media/")
+        ) {
+            runCatching { return contentResolver.loadThumbnail(item.uri, Size(size, size), null) }
+        }
+        val art = item.artUriString ?: return null
+        val bytes = if (art.startsWith("http://") || art.startsWith("https://")) {
+            val conn = URL(art).openConnection() as HttpURLConnection
+            try {
+                conn.connectTimeout = 5000
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "KOLIRPlayer/1.2")
+                if (conn.responseCode !in 200..299) return null
+                // Логотипы маленькие; не качаем больше 2 МБ
+                conn.inputStream.use { it.readNBytesCompat(2 * 1024 * 1024) }
+            } finally {
+                conn.disconnect()
+            }
+        } else {
+            contentResolver.openInputStream(item.artUri ?: return null)?.use { it.readNBytesCompat(8 * 1024 * 1024) }
+                ?: return null
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / (sample * 2) >= size && bounds.outHeight / (sample * 2) >= size) sample *= 2
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        while (out.size() < limit) {
+            val n = read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private inner class PlaylistListAdapter : BaseAdapter() {
+        private var items: List<Playlist> = emptyList()
+
+        fun submit(next: List<Playlist>) {
+            items = next
+            notifyDataSetChanged()
+        }
+
+        override fun getCount(): Int = items.size
+        override fun getItem(position: Int): Any = items[position]
+        override fun getItemId(position: Int): Long = items[position].id.hashCode().toLong()
+
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+            val p = items[position]
+            val tv = (convertView as? TextView) ?: TextView(this@MainActivity).apply {
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+            }
+            tv.text = (if (p.isFavorites) "♥  " else "≡  ") + "${p.name}   ·   ${p.items.size}"
+            tv.setTextColor(if (p.isFavorites) Color.parseColor("#FF2A85") else Color.WHITE)
+            tv.background = cardDrawable("#141724", "#20273D", 12)
+            return tv
+        }
+    }
+
     private fun switchTab(tabIndex: Int) {
         playerTabContainer.visibility = if (tabIndex == 0) View.VISIBLE else View.GONE
         tracksTabContainer.visibility = if (tabIndex == 1) View.VISIBLE else View.GONE
         radioTabContainer.visibility = if (tabIndex == 2) View.VISIBLE else View.GONE
+        playlistsTabContainer.visibility = if (tabIndex == 3) View.VISIBLE else View.GONE
 
-        val buttons = listOf(tabPlayerBtn, tabTracksBtn, tabRadioBtn)
+        val buttons = listOf(tabPlayerBtn, tabTracksBtn, tabRadioBtn, tabPlaylistsBtn)
         buttons.forEachIndexed { idx, btn ->
             if (idx == tabIndex) {
                 btn.setTextColor(Color.parseColor("#0A0B10"))
