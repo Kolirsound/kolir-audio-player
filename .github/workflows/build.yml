@@ -2,6 +2,9 @@ name: Build KOLIR APK
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main, 'claude/**']
+  pull_request:
 
 jobs:
   build:
@@ -20,6 +23,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Unit tests
+        run: gradle testDebugUnitTest
 
       - name: Build Debug APK
         run: gradle assembleDebug

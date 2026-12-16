@@ -25,6 +25,8 @@ class MediaRepository(context: Context) {
         private const val STREAM_ARTIST = "Онлайн-поток"
         private const val LOCAL_ARTIST = "Файл на устройстве"
         private const val UNKNOWN_ARTIST = "Неизвестный исполнитель"
+        private const val KEY_PLAYLISTS = "playlists_json"
+        private val ALBUM_ART_URI: Uri = Uri.parse("content://media/external/audio/albumart")
     }
 
     private val appContext = context.applicationContext
@@ -38,7 +40,7 @@ class MediaRepository(context: Context) {
             val arr = JSONArray(raw)
             List(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
-                streamItem(o.getLong("id"), o.getString("title"), o.getString("url"))
+                streamItem(o.getLong("id"), o.getString("title"), o.getString("url"), o.optString("art", "").ifBlank { null })
             }
         } catch (e: Throwable) {
             // Повреждённый JSON не должен ронять приложение: просто начинаем с пустого списка
@@ -47,9 +49,11 @@ class MediaRepository(context: Context) {
         }
     }
 
-    fun addStream(title: String, url: String): List<MediaItem> {
+    fun addStream(title: String, url: String, artUrl: String? = null): List<MediaItem> {
+        val existing = loadStreams()
+        if (existing.any { it.uriString == url }) return existing
         val name = title.ifBlank { Uri.parse(url).host ?: "Поток" }
-        val updated = loadStreams() + streamItem(System.currentTimeMillis(), name, url)
+        val updated = existing + streamItem(System.currentTimeMillis(), name, url, artUrl)
         saveStreams(updated)
         return updated
     }
@@ -67,20 +71,30 @@ class MediaRepository(context: Context) {
                 JSONObject()
                     .put("id", item.id)
                     .put("title", item.title)
-                    .put("url", item.uri.toString())
+                    .put("url", item.uriString)
+                    .apply { item.artUriString?.let { put("art", it) } }
             )
         }
         prefs.edit().putString(KEY_STREAMS, arr.toString()).apply()
     }
 
-    private fun streamItem(id: Long, title: String, url: String) = MediaItem(
+    private fun streamItem(id: Long, title: String, url: String, artUrl: String? = null) = MediaItem(
         id = id,
         title = title,
         artist = STREAM_ARTIST,
-        uri = Uri.parse(url),
+        uriString = url,
         durationMs = 0,
-        isStream = true
+        isStream = true,
+        artUriString = artUrl
     )
+
+    // ==================== ПЛЕЙЛИСТЫ ====================
+
+    fun loadPlaylists(): Playlists = Playlists.fromJson(prefs.getString(KEY_PLAYLISTS, null))
+
+    fun savePlaylists(playlists: Playlists) {
+        prefs.edit().putString(KEY_PLAYLISTS, playlists.toJson()).apply()
+    }
 
     // ==================== ТРЕКИ УСТРОЙСТВА ====================
 
@@ -94,7 +108,8 @@ class MediaRepository(context: Context) {
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.TITLE,
             MediaStore.Audio.Media.ARTIST,
-            MediaStore.Audio.Media.DURATION
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.ALBUM_ID
         )
         val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0"
         val sortOrder = "${MediaStore.Audio.Media.TITLE} COLLATE NOCASE ASC"
@@ -111,6 +126,7 @@ class MediaRepository(context: Context) {
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                 val durCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+                val albumCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
 
                 while (c.moveToNext()) {
                     val id = c.getLong(idCol)
@@ -121,9 +137,12 @@ class MediaRepository(context: Context) {
                         id = id,
                         title = c.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "Без названия",
                         artist = artist,
-                        uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id),
+                        uriString = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString(),
                         durationMs = c.getLong(durCol).toInt(),
-                        isStream = false
+                        isStream = false,
+                        artUriString = c.getLong(albumCol).takeIf { it > 0 }?.let {
+                            ContentUris.withAppendedId(ALBUM_ART_URI, it).toString()
+                        }
                     )
                 }
             }
@@ -152,7 +171,7 @@ class MediaRepository(context: Context) {
             id = uri.toString().hashCode().toLong(),
             title = title,
             artist = LOCAL_ARTIST,
-            uri = uri,
+            uriString = uri.toString(),
             durationMs = readDurationMs(uri),
             isStream = false
         )
