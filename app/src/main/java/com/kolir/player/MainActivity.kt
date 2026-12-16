@@ -76,7 +76,6 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private var streams: List<MediaItem> = emptyList()
     private var searchQuery: String = ""
     private var isSeeking = false
-    private var updatingUiProgrammatically = false
 
     // Вкладки
     private lateinit var tabPlayerBtn: Button
@@ -97,15 +96,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private lateinit var timeTotalView: TextView
     private lateinit var progressBar: SeekBar
     private lateinit var playPauseBtn: Button
-    private lateinit var aiSwitch: Switch
-    private lateinit var limiterSwitch: Switch
-    private lateinit var presetRow: LinearLayout
-    private lateinit var bassValueView: TextView
-    private lateinit var bassSeekBar: SeekBar
-    private val presetButtons = mutableMapOf<String, Button>()
-    private val bandLabelViews = mutableListOf<TextView>()
-    private val bandValueViews = mutableListOf<TextView>()
-    private val bandSeekBars = mutableListOf<SeekBar>()
+    private lateinit var eqPanel: ProEqPanel
 
     // UI: Библиотека и Радио
     private lateinit var libraryStatusView: TextView
@@ -180,13 +171,13 @@ class MainActivity : Activity(), PlaybackService.Listener {
             service.setListener(this@MainActivity)
             service.dspEngine.onSpectrumUpdated = { bars ->
                 spectrumView.updateBars(bars)
+                eqPanel.onSpectrum(bars)
             }
             service.dspEngine.onStateChanged = {
                 syncDspUiFromEngine()
             }
             service.dspEngine.refreshVisualizerPermission()
 
-            buildPresetButtonsIfNeeded(service.dspEngine)
             syncPlaybackUiFromService()
             syncDspUiFromEngine()
         }
@@ -214,6 +205,17 @@ class MainActivity : Activity(), PlaybackService.Listener {
         updateRadioUi()
         updatePlaylistsUi()
         uiHandler.post(progressTicker)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        eqPanel.start()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        eqPanel.stop()
+        playbackService?.dspEngine?.savePreferences()
     }
 
     override fun onDestroy() {
@@ -286,66 +288,13 @@ class MainActivity : Activity(), PlaybackService.Listener {
         updateQueueControls()
     }
 
-    // Флаг updatingUiProgrammatically не должен застревать: если синхронизация упадёт,
-    // все ручные слайдеры и переключатели перестанут реагировать на пользователя.
     private fun syncDspUiFromEngine() {
         val engine = playbackService?.dspEngine ?: return
-        updatingUiProgrammatically = true
         try {
-            syncDspUiBody(engine)
+            eqPanel.sync()
+            dspStatusView.text = engine.getStatusSummary()
         } catch (e: Throwable) {
             Log.e(TAG, "syncDspUiFromEngine: сбой синхронизации UI", e)
-        } finally {
-            updatingUiProgrammatically = false
-        }
-    }
-
-    private fun syncDspUiBody(engine: AudioDspEngine) {
-
-        aiSwitch.isChecked = engine.aiEqEnabled
-        limiterSwitch.isChecked = engine.antiClipEnabled
-        bassSeekBar.progress = engine.bassStrength.coerceIn(0, 1000)
-        bassValueView.text = "${engine.bassStrength / 10}%"
-
-        val bands = engine.getActiveBandsDb()
-        for (i in 0 until AudioDspEngine.BAND_COUNT) {
-            val db = bands[i].coerceIn(AudioDspEngine.MIN_DB, AudioDspEngine.MAX_DB)
-            bandLabelViews[i].text = engine.getBandLabel(i)
-            bandSeekBars[i].progress = ((db - AudioDspEngine.MIN_DB) * 10f).roundToInt().coerceIn(0, 240)
-            bandValueViews[i].text = formatDb(db)
-        }
-
-        for ((presetId, btn) in presetButtons) {
-            val active = presetId == engine.activePresetId && !engine.aiEqEnabled
-            if (active) {
-                btn.setTextColor(Color.parseColor("#0A0B10"))
-                btn.background = pillDrawable("#00F0FF", "#00F0FF", 12)
-            } else {
-                btn.setTextColor(Color.parseColor("#C8D2EC"))
-                btn.background = pillDrawable("#1B2033", "#2D3654", 12)
-            }
-        }
-
-        dspStatusView.text = engine.getStatusSummary()
-    }
-
-    private fun buildPresetButtonsIfNeeded(engine: AudioDspEngine) {
-        if (presetButtons.isNotEmpty()) return
-        presetRow.removeAllViews()
-        for (preset in engine.presets) {
-            val btn = Button(this).apply {
-                text = preset.title
-                textSize = 12f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14), dp(8), dp(14), dp(8))
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    dp(42)
-                ).apply { rightMargin = dp(8) }
-                setOnClickListener { playbackService?.dspEngine?.applyPreset(preset.id) }
-            }
-            presetButtons[preset.id] = btn
-            presetRow.addView(btn)
         }
     }
 
@@ -672,155 +621,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
         playerCard.addView(utilityRow)
         root.addView(playerCard)
 
-        // Режимы DSP
-        val smartCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = cardDrawable("#141724", "#222A42", 16)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-        }
-
-        aiSwitch = Switch(this).apply {
-            text = "AI Smart EQ 2.0 (плавный автобаланс)"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(4), 0, dp(8))
-            setOnCheckedChangeListener { _, checked ->
-                if (!updatingUiProgrammatically) {
-                    playbackService?.dspEngine?.setAiEqEnabled(checked)
-                    if (checked) ensureVisualizerPermission()
-                }
-            }
-        }
-        smartCard.addView(aiSwitch)
-
-        limiterSwitch = Switch(this).apply {
-            text = "Anti-Clip Лимитер (защита от хрипа)"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(0, dp(4), 0, dp(4))
-            setOnCheckedChangeListener { _, checked ->
-                if (!updatingUiProgrammatically) {
-                    playbackService?.dspEngine?.setAntiClipEnabled(checked)
-                }
-            }
-        }
-        smartCard.addView(limiterSwitch)
-        root.addView(smartCard)
-
-        // Пресеты
-        val presetHeader = TextView(this).apply {
-            text = "КЛУБНЫЕ ПРЕСЕТЫ"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#8A94B0"))
-            setPadding(dp(4), dp(14), 0, dp(8))
-        }
-        root.addView(presetHeader)
-
-        val presetScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-        presetRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        presetScroll.addView(presetRow)
-        root.addView(presetScroll)
-
-        // Bass Boost + 5-полосный EQ
-        val eqCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            background = cardDrawable("#141724", "#222A42", 16)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(12) }
-        }
-
-        val bassHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val bassTitle = TextView(this).apply {
-            text = "BASS BOOST"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#FF2A85"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        bassValueView = TextView(this).apply {
-            text = "65%"
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-        }
-        bassHeaderRow.addView(bassTitle)
-        bassHeaderRow.addView(bassValueView)
-        eqCard.addView(bassHeaderRow)
-
-        bassSeekBar = SeekBar(this).apply {
-            max = 1000
-            setPadding(dp(8), dp(6), dp(8), dp(14))
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    if (fromUser && !updatingUiProgrammatically) {
-                        bassValueView.text = "${progress / 10}%"
-                        playbackService?.dspEngine?.setBassStrength(progress)
-                    }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        eqCard.addView(bassSeekBar)
-
-        for (i in 0 until AudioDspEngine.BAND_COUNT) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(4), 0, 0)
-            }
-            val labelView = TextView(this).apply {
-                text = "Полоса ${i + 1}"
-                textSize = 12f
-                setTextColor(Color.parseColor("#B5C0DC"))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            val valView = TextView(this).apply {
-                text = "0.0 dB"
-                textSize = 12f
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(Color.parseColor("#00F0FF"))
-            }
-            row.addView(labelView)
-            row.addView(valView)
-            eqCard.addView(row)
-
-            val sb = SeekBar(this).apply {
-                max = 240
-                progress = 120
-                setPadding(dp(8), dp(2), dp(8), dp(8))
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
-                        if (fromUser && !updatingUiProgrammatically) {
-                            val db = (progress - 120) / 10f
-                            valView.text = formatDb(db)
-                            playbackService?.dspEngine?.setBandDb(i, db)
-                        }
-                    }
-                    override fun onStartTrackingTouch(bar: SeekBar?) {}
-                    override fun onStopTrackingTouch(bar: SeekBar?) {}
-                })
-            }
-            eqCard.addView(sb)
-            bandLabelViews.add(labelView)
-            bandValueViews.add(valView)
-            bandSeekBars.add(sb)
-        }
-
-        root.addView(eqCard)
+        // Профессиональный эквалайзер KOLIR
+        eqPanel = ProEqPanel(this, { playbackService?.dspEngine }, { ensureVisualizerPermission() })
+        root.addView(eqPanel.root)
         scroll.addView(root)
         return scroll
     }
