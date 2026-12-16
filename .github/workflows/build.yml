@@ -9,6 +9,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      # Нужен для публикации релиза с APK
+      contents: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -35,3 +38,17 @@ jobs:
         with:
           name: kolir-audio-player-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      # Каждая сборка main публикуется релизом: ссылка .../releases/latest всегда ведёт на свежий APK,
+      # который можно скачать и установить прямо с телефона, без входа в GitHub и без zip.
+      - name: Publish APK release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk kolir-player.apk
+          gh release create "build-${{ github.run_number }}" kolir-player.apk \
+            --target "${{ github.sha }}" \
+            --title "KOLIR Player — сборка ${{ github.run_number }}" \
+            --notes "Свежая сборка из main (${{ github.sha }}). Скачайте kolir-player.apk на телефоне и установите." \
+            --latest
