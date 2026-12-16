@@ -11,8 +11,8 @@ android {
         applicationId = "com.kolir.player"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     buildTypes {
@@ -32,4 +32,5 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

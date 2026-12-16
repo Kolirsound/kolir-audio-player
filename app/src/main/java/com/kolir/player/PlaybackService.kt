@@ -36,6 +36,9 @@ class PlaybackService : Service() {
         const val ACTION_NEXT = "com.kolir.player.ACTION_NEXT"
         const val ACTION_PREV = "com.kolir.player.ACTION_PREV"
         const val ACTION_STOP = "com.kolir.player.ACTION_STOP"
+
+        /** Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток. */
+        const val MAX_STREAM_RECONNECTS = 5
     }
 
     interface Listener {
@@ -65,6 +68,11 @@ class PlaybackService : Service() {
         private set
     var isPreparing: Boolean = false
         private set
+
+    var isReconnecting: Boolean = false
+        private set
+    private var reconnectAttempts: Int = 0
+    private var pendingReconnect: Runnable? = null
 
     private var resumeOnFocusGain: Boolean = false
     private var isNoisyReceiverRegistered: Boolean = false
@@ -136,6 +144,7 @@ class PlaybackService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         unregisterNoisyReceiver()
+        cancelReconnect()
         releasePlayer()
         abandonAudioFocus()
         try {
@@ -179,12 +188,14 @@ class PlaybackService : Service() {
 
     fun playQueue(items: List<MediaItem>, startIndex: Int) {
         if (items.isEmpty()) return
+        cancelReconnect()
         queue = items
         currentIndex = startIndex.coerceIn(0, items.lastIndex)
         startItem(queue[currentIndex])
     }
 
     fun playSingle(item: MediaItem) {
+        cancelReconnect()
         queue = listOf(item)
         currentIndex = 0
         startItem(item)
@@ -192,6 +203,14 @@ class PlaybackService : Service() {
 
     fun togglePlayPause() {
         if (isPreparing) return
+        if (isReconnecting) {
+            // Пауза во время переподключения: прекращаем попытки
+            cancelReconnect()
+            updateMediaSessionState()
+            updateNotification(promoteForeground = false)
+            notifyListener()
+            return
+        }
         val mp = mediaPlayer
         if (mp == null) {
             val item = currentItem ?: queue.firstOrNull() ?: return
@@ -245,6 +264,7 @@ class PlaybackService : Service() {
 
     fun playNext() {
         if (queue.isEmpty()) return
+        cancelReconnect()
         currentIndex = if (currentIndex < 0 || currentIndex + 1 >= queue.size) {
             0
         } else {
@@ -260,6 +280,7 @@ class PlaybackService : Service() {
             return
         }
         if (queue.isEmpty()) return
+        cancelReconnect()
         currentIndex = if (currentIndex <= 0) {
             queue.lastIndex
         } else {
@@ -270,6 +291,7 @@ class PlaybackService : Service() {
 
     fun stopPlaybackAndForeground() {
         resumeOnFocusGain = false
+        cancelReconnect()
         releasePlayer()
         abandonAudioFocus()
         isPreparing = false
@@ -299,6 +321,9 @@ class PlaybackService : Service() {
 
         if (!requestAudioFocus()) {
             isPreparing = false
+            updateMediaSessionState()
+            // Без фокуса не играем: не держим сервис в foreground с «загрузкой» в шторке
+            updateNotification(promoteForeground = false)
             notifyError("Нет аудиофокуса")
             notifyListener()
             return
@@ -326,6 +351,8 @@ class PlaybackService : Service() {
 
                 setOnPreparedListener { player ->
                     isPreparing = false
+                    isReconnecting = false
+                    reconnectAttempts = 0
                     dspEngine.attachToSession(player.audioSessionId)
                     player.start()
                     mediaSession.isActive = true
@@ -338,7 +365,16 @@ class PlaybackService : Service() {
                 setOnCompletionListener {
                     updateMediaSessionState()
                     notifyListener()
-                    if (!item.isStream && queue.size > 1) {
+                    if (item.isStream) {
+                        // У живого потока «конец» означает обрыв соединения
+                        releasePlayer()
+                        if (scheduleStreamReconnect(item)) {
+                            updateMediaSessionState()
+                            updateNotification(promoteForeground = true)
+                        } else {
+                            updateNotification(promoteForeground = false)
+                        }
+                    } else if (queue.size > 1) {
                         playNext()
                     } else {
                         updateNotification(promoteForeground = false)
@@ -350,10 +386,16 @@ class PlaybackService : Service() {
                     // Освобождаем плеер в состоянии ошибки: иначе следующий start() падает молча,
                     // а togglePlayPause() пойдёт по ветке resume() вместо повторного запуска трека.
                     releasePlayer()
-                    updateMediaSessionState()
-                    updateNotification(promoteForeground = false)
-                    notifyError("Ошибка воспроизведения ($what/$extra)")
-                    notifyListener()
+                    if (item.isStream && scheduleStreamReconnect(item)) {
+                        updateMediaSessionState()
+                        updateNotification(promoteForeground = true)
+                        notifyListener()
+                    } else {
+                        updateMediaSessionState()
+                        updateNotification(promoteForeground = false)
+                        notifyError("Ошибка воспроизведения ($what/$extra)")
+                        notifyListener()
+                    }
                     true
                 }
             }
@@ -362,9 +404,45 @@ class PlaybackService : Service() {
             mp.prepareAsync()
         } catch (e: Throwable) {
             isPreparing = false
+            releasePlayer()
+            updateMediaSessionState()
+            updateNotification(promoteForeground = false)
             notifyError("Не удалось открыть источник: ${e.message}")
             notifyListener()
         }
+    }
+
+    /**
+     * Планирует повторное подключение к оборвавшемуся потоку с нарастающей задержкой.
+     * Возвращает false, если попытки исчерпаны или поток уже сменили.
+     */
+    private fun scheduleStreamReconnect(item: MediaItem): Boolean {
+        if (currentItem?.uri != item.uri) return false
+        if (reconnectAttempts >= MAX_STREAM_RECONNECTS) {
+            isReconnecting = false
+            reconnectAttempts = 0
+            notifyError("Поток недоступен: попытки переподключения исчерпаны")
+            return false
+        }
+        val delayMs = SpectrumMath.reconnectDelayMs(reconnectAttempts)
+        reconnectAttempts++
+        isReconnecting = true
+        pendingReconnect?.let { mainHandler.removeCallbacks(it) }
+        val task = Runnable {
+            pendingReconnect = null
+            if (currentItem?.uri == item.uri && isReconnecting) startItem(item)
+        }
+        pendingReconnect = task
+        mainHandler.postDelayed(task, delayMs)
+        Log.i(TAG, "Переподключение потока через $delayMs мс (попытка $reconnectAttempts)")
+        return true
+    }
+
+    private fun cancelReconnect() {
+        pendingReconnect?.let { mainHandler.removeCallbacks(it) }
+        pendingReconnect = null
+        isReconnecting = false
+        reconnectAttempts = 0
     }
 
     private fun ensureServiceStarted() {
@@ -441,7 +519,7 @@ class PlaybackService : Service() {
 
     private fun updateMediaSessionState() {
         val stateCode = when {
-            isPreparing -> PlaybackState.STATE_BUFFERING
+            isPreparing || isReconnecting -> PlaybackState.STATE_BUFFERING
             isPlaying() -> PlaybackState.STATE_PLAYING
             currentItem != null -> PlaybackState.STATE_PAUSED
             else -> PlaybackState.STATE_STOPPED
@@ -486,6 +564,7 @@ class PlaybackService : Service() {
         val item = currentItem
         val title = item?.title ?: "KOLIR Player"
         val subtitle = when {
+            isReconnecting -> "Переподключение..."
             isPreparing -> "Загрузка..."
             item != null -> item.artist
             else -> "KOLIR SOUND Engine"
@@ -523,7 +602,7 @@ class PlaybackService : Service() {
             .setContentText(subtitle)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openAppIntent)
-            .setOngoing(isPlaying() || isPreparing)
+            .setOngoing(isPlaying() || isPreparing || isReconnecting)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setStyle(
                 Notification.MediaStyle()

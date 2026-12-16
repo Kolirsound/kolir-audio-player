@@ -54,6 +54,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         private const val REQ_PERMISSIONS = 1002
         private const val PERM_READ_MEDIA_AUDIO = "android.permission.READ_MEDIA_AUDIO"
         private const val PERM_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
+        private const val REQ_VISUALIZER = 1003
     }
 
     private lateinit var mediaRepository: MediaRepository
@@ -110,7 +111,11 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 if (item?.isStream == true) {
                     progressBar.max = 100
                     progressBar.progress = if (service.isPlaying()) 100 else 0
-                    timeCurrentView.text = if (service.isPlaying()) "LIVE" else "ОСТАНОВЛЕНО"
+                    timeCurrentView.text = when {
+                        service.isReconnecting -> "ПЕРЕПОДКЛЮЧЕНИЕ"
+                        service.isPlaying() -> "LIVE"
+                        else -> "ОСТАНОВЛЕНО"
+                    }
                     timeTotalView.text = "ПОТОК"
                 } else if (item != null) {
                     val dur = service.getDuration().coerceAtLeast(1)
@@ -219,11 +224,12 @@ class MainActivity : Activity(), PlaybackService.Listener {
             trackTitleView.text = item.title
             trackArtistView.text = if (item.isStream) "🔴 LIVE • ${item.artist}" else item.artist
             playPauseBtn.text = when {
+                service.isReconnecting -> "ПЕРЕПОДКЛЮЧЕНИЕ..."
                 service.isPreparing -> "ЗАГРУЗКА..."
                 service.isPlaying() -> "PAUSE"
                 else -> "PLAY"
             }
-            if (!service.isPlaying() && !service.isPreparing) {
+            if (!service.isPlaying() && !service.isPreparing && !service.isReconnecting) {
                 spectrumView.decayToZero()
             }
         }
@@ -417,6 +423,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 dp(120)
             ).apply { bottomMargin = dp(12) }
             background = cardDrawable("#111420", "#1E2740", 16)
+            contentDescription = "Спектр. Нажмите, чтобы включить анализ звука"
+            setOnClickListener { ensureVisualizerPermission() }
         }
         root.addView(spectrumView)
 
@@ -579,6 +587,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             setOnCheckedChangeListener { _, checked ->
                 if (!updatingUiProgrammatically) {
                     playbackService?.dspEngine?.setAiEqEnabled(checked)
+                    if (checked) ensureVisualizerPermission()
                 }
             }
         }
@@ -1114,12 +1123,47 @@ class MainActivity : Activity(), PlaybackService.Listener {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_VISUALIZER) {
+            if (hasVisualizerPermission()) {
+                playbackService?.dspEngine?.refreshVisualizerPermission()
+            } else {
+                Toast.makeText(
+                    this,
+                    "Без доступа к анализу звука спектр и AI EQ не работают",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
         if (requestCode == REQ_PERMISSIONS) {
             playbackService?.dspEngine?.refreshVisualizerPermission()
             if (hasStoragePermission()) {
                 loadDeviceTracks()
             }
         }
+    }
+
+    // Visualizer (спектр и AI EQ) требует RECORD_AUDIO. Микрофон не используется:
+    // анализируется только звук плеера, поэтому объясняем это перед системным запросом.
+    private fun hasVisualizerPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun ensureVisualizerPermission() {
+        if (hasVisualizerPermission()) return
+        AlertDialog.Builder(this)
+            .setTitle("Анализ звука")
+            .setMessage(
+                "Для спектра и AI EQ Android требует разрешение «Микрофон». " +
+                    "KOLIR не записывает звук с микрофона: анализируется только музыка, которую играет плеер."
+            )
+            .setPositiveButton("Разрешить") { _, _ ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_VISUALIZER)
+                }
+            }
+            .setNegativeButton("Не сейчас", null)
+            .show()
     }
 
     private fun formatTime(ms: Int): String {

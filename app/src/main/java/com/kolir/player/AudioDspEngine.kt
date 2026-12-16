@@ -10,13 +10,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.util.Locale
-import kotlin.math.ceil
-import kotlin.math.hypot
-import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class AudioDspEngine(context: Context) {
 
@@ -52,6 +48,7 @@ class AudioDspEngine(context: Context) {
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var visualizer: Visualizer? = null
     private var currentSessionId: Int = 0
+    private var deviceCentersHz: FloatArray = FloatArray(0)
 
     private val userBandsDb = FloatArray(BAND_COUNT) { 0f }
     private val aiBandsDb = FloatArray(BAND_COUNT) { 0f }
@@ -99,16 +96,20 @@ class AudioDspEngine(context: Context) {
         try {
             val eq = Equalizer(0, sessionId).apply { enabled = true }
             equalizer = eq
-            val bands = min(BAND_COUNT, eq.numberOfBands.toInt())
-            for (i in 0 until bands) {
-                val freqHz = eq.getCenterFreq(i.toShort()) / 1000
+            val deviceBands = eq.numberOfBands.toInt()
+            deviceCentersHz = FloatArray(deviceBands) { eq.getCenterFreq(it.toShort()) / 1000f }
+            // Подписи и зоны анализа берём с устройства, только если у него ровно 5 полос;
+            // иначе остаются номинальные полосы KOLIR, а усиление интерполируется на полосы устройства.
+            val centers = if (deviceBands == BAND_COUNT) deviceCentersHz else SpectrumMath.NOMINAL_CENTERS_HZ
+            for (i in 0 until BAND_COUNT) {
+                val freqHz = centers[i].roundToInt()
                 bandLabels[i] = if (freqHz >= 1000) {
                     String.format(Locale.US, "%.1f кГц", freqHz / 1000f)
                 } else {
                     "$freqHz Гц"
                 }
             }
-            updateBandEdges(eq, bands)
+            bandEdgesHz = SpectrumMath.edgesFromCenters(centers)
         } catch (e: Throwable) {
             Log.w(TAG, "Equalizer unavailable (нет MODIFY_AUDIO_SETTINGS или эффект не поддержан)", e)
             equalizer = null
@@ -157,6 +158,9 @@ class AudioDspEngine(context: Context) {
         attachVisualizer(sessionId)
         notifyStateChanged()
     }
+
+    val hasVisualizer: Boolean
+        get() = visualizer != null
 
     fun refreshVisualizerPermission() {
         if (visualizer == null && currentSessionId != 0) {
@@ -283,9 +287,17 @@ class AudioDspEngine(context: Context) {
                 val range = eq.bandLevelRange
                 val minMb = range[0].toInt()
                 val maxMb = range[1].toInt()
-                val count = min(BAND_COUNT, eq.numberOfBands.toInt())
+                val count = eq.numberOfBands.toInt()
                 for (i in 0 until count) {
-                    val compensatedDb = activeBands[i] - lastHeadroomCutDb
+                    // На 5-полосных устройствах — прямое соответствие, на остальных — интерполяция по частоте
+                    val bandDb = if (count == BAND_COUNT || i >= deviceCentersHz.size) {
+                        activeBands[min(i, BAND_COUNT - 1)]
+                    } else {
+                        SpectrumMath.interpolateGainDb(
+                            deviceCentersHz[i], SpectrumMath.NOMINAL_CENTERS_HZ, activeBands
+                        )
+                    }
+                    val compensatedDb = bandDb - lastHeadroomCutDb
                     val targetMb = (compensatedDb * 100f).roundToInt().coerceIn(minMb, maxMb)
                     eq.setBandLevel(i.toShort(), targetMb.toShort())
                 }
@@ -312,19 +324,8 @@ class AudioDspEngine(context: Context) {
         }
     }
 
-    // Границы полос — геометрические середины между центрами эквалайзера,
-    // чтобы подписи полос и зоны анализа совпадали на любом устройстве.
-    private fun updateBandEdges(eq: Equalizer, bands: Int) {
-        if (bands != BAND_COUNT) return
-        val centers = FloatArray(bands) { eq.getCenterFreq(it.toShort()) / 1000f }
-        val edges = FloatArray(BAND_COUNT + 1)
-        edges[0] = 20f
-        edges[BAND_COUNT] = 20000f
-        for (i in 1 until BAND_COUNT) edges[i] = sqrt(centers[i - 1] * centers[i])
-        bandEdgesHz = edges
-    }
-
-    // Визуализатор не требует RECORD_AUDIO: захват FFT не пишет звук с микрофона.
+    // Visualizer требует разрешение RECORD_AUDIO (без него конструктор бросает исключение),
+    // хотя звук с микрофона не пишется: анализируется только выход плеера.
     private fun attachVisualizer(sessionId: Int) {
         try {
             val sizeRange = Visualizer.getCaptureSizeRange()
@@ -347,42 +348,11 @@ class AudioDspEngine(context: Context) {
     }
 
     // Вызывается из фонового потока Visualizer. Здесь только чистые вычисления без общего изменяемого состояния.
+    // samplingRate приходит в миллигерцах: пересчёт в Гц делает SpectrumMath.
     private fun processFftFrame(fft: ByteArray, samplingRate: Int) {
-        val bins = fft.size / 2
-        if (bins < 32) return
-        // Visualizer отдаёт bins комплексных бинов на диапазон 0..samplingRate/2
-        val binHz = samplingRate / 2f / bins
-
-        val visualBars = FloatArray(SPECTRUM_BARS)
-        for (bar in 0 until SPECTRUM_BARS) {
-            val startBin = max(1, (bar * bins) / (SPECTRUM_BARS * 2))
-            val endBin = max(startBin + 1, ((bar + 1) * bins) / (SPECTRUM_BARS * 2))
-            var sum = 0f
-            for (k in startBin until min(endBin, bins)) {
-                val re = fft[2 * k].toFloat()
-                val im = fft[2 * k + 1].toFloat()
-                sum += hypot(re, im)
-            }
-            val avg = sum / (endBin - startBin)
-            visualBars[bar] = (ln(1f + avg) / 4.8f).coerceIn(0f, 1f)
-        }
-
-        // Полуинтервалы [from, to) по частотным границам полос; бин 0 (DC) пропускаем
-        val edges = bandEdgesHz
-        val frameEnergy = FloatArray(BAND_COUNT)
-        for (z in 0 until BAND_COUNT) {
-            val from = max(1, ceil(edges[z] / binHz).toInt())
-            val to = min(bins, max(from + 1, ceil(edges[z + 1] / binHz).toInt()))
-            var sum = 0f
-            for (k in from until to) {
-                val re = fft[2 * k].toFloat()
-                val im = fft[2 * k + 1].toFloat()
-                sum += hypot(re, im)
-            }
-            val count = max(1, to - from)
-            frameEnergy[z] = (ln(1f + sum / count) / 4.5f).coerceIn(0f, 1f)
-        }
-
+        if (fft.size / 2 < 32) return
+        val visualBars = SpectrumMath.spectrumBars(fft, samplingRate, SPECTRUM_BARS)
+        val frameEnergy = SpectrumMath.bandEnergies(fft, samplingRate, bandEdgesHz)
         // Всё, что меняет состояние движка, выполняем на главном потоке
         mainHandler.post { onFftFrameOnMainThread(visualBars, frameEnergy) }
     }
