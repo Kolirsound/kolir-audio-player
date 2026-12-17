@@ -38,6 +38,10 @@ class PlaybackService : MediaSessionService() {
         private const val PREFS_NAME = "kolir_playback_prefs"
         private const val KEY_QUEUE = "queue_snapshot"
         private const val SAVE_INTERVAL_MS = 15_000L
+        private const val KEY_CROSSFADE = "crossfade_sec"
+        private const val CROSSFADE_TICK_MS = 50L
+        /** Если второй плеер не заиграл за это время, переход делаем обычным, без кроссфейда. */
+        private const val TAIL_START_TIMEOUT_MS = 1_500L
 
         /** Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток. */
         const val MAX_STREAM_RECONNECTS = 5
@@ -67,6 +71,159 @@ class PlaybackService : MediaSessionService() {
     private var reconnectAttempts: Int = 0
     private var pendingReconnect: Runnable? = null
 
+    // ==================== КРОССФЕЙД ====================
+    // «Хвост» уходящего трека доигрывает отдельный плеер без аудиофокуса и без MediaSession,
+    // а основной плеер (его видят шторка, гарнитура и Auto) уже играет следующий трек.
+
+    private var tailPlayer: ExoPlayer? = null
+    private var tailKey: String? = null
+    private var fadeStartedAt = 0L
+    private var fading = false
+    private var tailRequestedAt = 0L
+
+    /** Длина кроссфейда в секундах; 0 — выключен. */
+    var crossfadeSec: Int = Crossfade.DEFAULT_SEC
+        private set
+
+    fun setCrossfadeSec(sec: Int) {
+        crossfadeSec = Crossfade.clampSec(sec)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_CROSSFADE, crossfadeSec).apply()
+        if (crossfadeSec == 0) cancelCrossfade()
+        scheduleCrossfadeTick()
+    }
+
+    val isCrossfading: Boolean
+        get() = fading
+
+    private val crossfadeTick = object : Runnable {
+        override fun run() {
+            onCrossfadeTick()
+            if (fading || (player.isPlaying && crossfadeSec > 0)) {
+                mainHandler.postDelayed(this, CROSSFADE_TICK_MS)
+            }
+        }
+    }
+
+    private fun scheduleCrossfadeTick() {
+        mainHandler.removeCallbacks(crossfadeTick)
+        if (fading || (player.isPlaying && crossfadeSec > 0)) mainHandler.postDelayed(crossfadeTick, CROSSFADE_TICK_MS)
+    }
+
+    private fun nextItem(): MediaItem? {
+        val idx = player.nextMediaItemIndex
+        if (idx == C.INDEX_UNSET) return null
+        return player.getMediaItemAt(idx).localConfiguration?.tag as? MediaItem
+    }
+
+    private fun onCrossfadeTick() {
+        if (fading) {
+            val p = Crossfade.progress(android.os.SystemClock.elapsedRealtime() - fadeStartedAt, crossfadeSec * 1000L)
+            player.volume = Crossfade.fadeIn(p)
+            tailPlayer?.volume = Crossfade.fadeOut(p)
+            if (p >= 1f) finishCrossfade()
+            return
+        }
+        val cfMs = crossfadeSec * 1000L
+        val item = currentItem ?: return
+        val dur = player.duration
+        if (dur == C.TIME_UNSET || dur <= 0) return
+        val next = nextItem()
+        val ok = Crossfade.eligible(
+            cfMs, dur, item.isStream, next?.isStream ?: true,
+            hasNext = next != null, repeatOne = player.repeatMode == Player.REPEAT_MODE_ONE
+        )
+        if (!ok) {
+            releaseTail()
+            return
+        }
+        val pos = player.currentPosition
+        val tail = tailPlayer
+        if (tail == null || tailKey != item.key) {
+            if (Crossfade.shouldArm(pos, dur, cfMs)) armTail(item, Crossfade.startAtMs(dur, cfMs))
+            return
+        }
+        if (!Crossfade.shouldStart(pos, dur, cfMs)) return
+        if (!tail.playWhenReady) {
+            // Второй плеер начинает с той же точки, пока неслышно; переход начнётся, когда он заиграет
+            tail.volume = 0f
+            tail.seekTo(player.currentPosition)
+            tail.playWhenReady = true
+            tailRequestedAt = android.os.SystemClock.elapsedRealtime()
+            return
+        }
+        if (tail.isPlaying) {
+            startFade()
+        } else if (android.os.SystemClock.elapsedRealtime() - tailRequestedAt > TAIL_START_TIMEOUT_MS) {
+            Log.w(TAG, "Кроссфейд пропущен: второй плеер не успел запуститься")
+            releaseTail()
+        }
+    }
+
+    /** Заранее открывает уходящий трек во втором плеере и ставит его на точку перехода. */
+    private fun armTail(item: MediaItem, atMs: Long) {
+        releaseTail()
+        // Хвост звучит через свою копию эквалайзера с теми же настройками
+        val dsp = ProEqDsp().apply { setSettings(dspEngine.settings) }
+        val factory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(KolirEqAudioProcessor(dsp)))
+                .build()
+        }
+        val tail = ExoPlayer.Builder(this, factory)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
+                /* handleAudioFocus= */ false
+            )
+            .build()
+        tail.setMediaItem(toExoItem(item), atMs)
+        tail.playWhenReady = false
+        tail.prepare()
+        tailPlayer = tail
+        tailKey = item.key
+    }
+
+    private fun startFade() {
+        fading = true
+        fadeStartedAt = android.os.SystemClock.elapsedRealtime()
+        tailPlayer?.volume = 1f
+        player.volume = 0f
+        crossfadeAdvancing = true
+        player.seekToNextMediaItem()
+        crossfadeAdvancing = false
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
+    }
+
+    private fun finishCrossfade() {
+        fading = false
+        player.volume = 1f
+        releaseTail()
+    }
+
+    /** Любое действие пользователя (пауза, перемотка, другой трек) обрывает переход. */
+    private fun cancelCrossfade() {
+        if (fading) player.volume = 1f
+        fading = false
+        releaseTail()
+    }
+
+    private fun releaseTail() {
+        tailPlayer?.let {
+            it.stop()
+            it.release()
+        }
+        tailPlayer = null
+        tailKey = null
+    }
+
+    private var crossfadeAdvancing = false
+
     private val periodicSave = object : Runnable {
         override fun run() {
             saveQueue()
@@ -81,6 +238,8 @@ class PlaybackService : MediaSessionService() {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             mainHandler.removeCallbacks(periodicSave)
+            if (!isPlaying && fading && player.playbackState != Player.STATE_BUFFERING) cancelCrossfade()
+            scheduleCrossfadeTick()
             if (isPlaying) {
                 isReconnecting = false
                 reconnectAttempts = 0
@@ -93,6 +252,10 @@ class PlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: ExoMediaItem?, reason: Int) {
             // Переход на другой элемент отменяет переподключение к предыдущему потоку
             cancelReconnect()
+            // Ручной переход во время кроссфейда обрывает его; автопереход самого кроссфейда — нет
+            val ownStep = crossfadeAdvancing ||
+                (fading && android.os.SystemClock.elapsedRealtime() - fadeStartedAt < 300L)
+            if (!ownStep && (fading || tailPlayer != null)) cancelCrossfade()
             saveQueue()
         }
 
@@ -154,6 +317,9 @@ class PlaybackService : MediaSessionService() {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         player.repeatMode = Player.REPEAT_MODE_ALL
+        crossfadeSec = Crossfade.clampSec(
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_CROSSFADE, Crossfade.DEFAULT_SEC)
+        )
         player.addListener(playerListener)
 
         mediaSession = MediaSession.Builder(this, player).build()
@@ -175,6 +341,8 @@ class PlaybackService : MediaSessionService() {
         saveQueue()
         cancelReconnect()
         mainHandler.removeCallbacks(periodicSave)
+        mainHandler.removeCallbacks(crossfadeTick)
+        releaseTail()
         dspEngine.releaseEffects()
         mediaSession?.run {
             player.removeListener(playerListener)
@@ -224,6 +392,7 @@ class PlaybackService : MediaSessionService() {
 
     fun playQueue(items: List<MediaItem>, startIndex: Int) {
         if (items.isEmpty()) return
+        cancelCrossfade()
         cancelReconnect()
         val start = startIndex.coerceIn(0, items.lastIndex)
         player.setMediaItems(items.map(::toExoItem), start, 0L)
@@ -254,12 +423,15 @@ class PlaybackService : MediaSessionService() {
 
     fun removeFromQueue(index: Int) {
         if (index !in 0 until player.mediaItemCount) return
+        // Очередь изменилась: заготовленный хвост мог относиться к другому соседу
+        if (!fading) releaseTail()
         player.removeMediaItem(index)
         saveQueue()
     }
 
     fun playQueueIndex(index: Int) {
         if (index !in 0 until player.mediaItemCount) return
+        cancelCrossfade()
         cancelReconnect()
         player.seekTo(index, 0L)
         resume()
@@ -277,6 +449,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     fun pause() {
+        cancelCrossfade()
         player.pause()
     }
 
@@ -289,11 +462,13 @@ class PlaybackService : MediaSessionService() {
 
     fun seekTo(positionMs: Int) {
         if (currentItem?.isStream == true) return
+        cancelCrossfade()
         player.seekTo(positionMs.coerceAtLeast(0).toLong())
     }
 
     fun playNext() {
         if (player.mediaItemCount == 0) return
+        cancelCrossfade()
         cancelReconnect()
         player.seekToNextMediaItem()
         resume()
@@ -301,6 +476,7 @@ class PlaybackService : MediaSessionService() {
 
     fun playPrevious() {
         if (player.mediaItemCount == 0) return
+        cancelCrossfade()
         cancelReconnect()
         val item = currentItem
         if (item != null && !item.isStream && player.currentPosition > 3500) {
@@ -327,6 +503,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     fun stopPlaybackAndForeground() {
+        cancelCrossfade()
         cancelReconnect()
         saveQueue()
         player.pause()
