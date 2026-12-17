@@ -64,6 +64,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
         private const val PERM_READ_MEDIA_AUDIO = "android.permission.READ_MEDIA_AUDIO"
         private const val PERM_POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
         private const val REQ_VISUALIZER = 1003
+        private const val RADIO_MY = 0
+        private const val RADIO_CATALOG = 1
+        private const val RADIO_KOLAB = 2
     }
 
     private lateinit var mediaRepository: MediaRepository
@@ -133,6 +136,21 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private lateinit var catalogStatusView: TextView
     private lateinit var catalogAdapter: MediaListAdapter
 
+    // Кроссфейд
+    private lateinit var crossfadeLabel: TextView
+    private lateinit var crossfadeSeek: SeekBar
+
+    // Радио KOLAB
+    private val kolabRadio = KolabRadio()
+    private lateinit var kolabSection: LinearLayout
+    private lateinit var radioKolabBtn: Button
+    private lateinit var kolabStatusView: TextView
+    private lateinit var kolabAdapter: MediaListAdapter
+    /** Строки списка KOLAB: эфир (поток) или сет (ссылку подписываем по нажатию). */
+    private var kolabEntries: List<Pair<MediaItem, KolabSet?>> = emptyList()
+    private var kolabLoaded = false
+    private var kolabRequestId = 0
+
     private val uiHandler = Handler(Looper.getMainLooper())
     private val progressTicker = object : Runnable {
         override fun run() {
@@ -180,6 +198,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
 
             syncPlaybackUiFromService()
             syncDspUiFromEngine()
+            crossfadeSeek.progress = service.crossfadeSec
+            crossfadeLabel.text = Crossfade.label(service.crossfadeSec)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -590,6 +610,39 @@ class MainActivity : Activity(), PlaybackService.Listener {
         queueRow.addView(queueBtn)
         playerCard.addView(queueRow)
 
+        // Кроссфейд: плавное сведение соседних треков (только файлы, не потоки)
+        val crossfadeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
+        crossfadeLabel = TextView(this).apply {
+            text = Crossfade.label(0)
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8D2EC"))
+            layoutParams = LinearLayout.LayoutParams(dp(132), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        crossfadeSeek = SeekBar(this).apply {
+            max = Crossfade.MAX_SEC
+            contentDescription = "Длина кроссфейда"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                    crossfadeLabel.text = Crossfade.label(progress)
+                    if (fromUser) playbackService?.setCrossfadeSec(progress)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        crossfadeRow.addView(crossfadeLabel)
+        crossfadeRow.addView(crossfadeSeek)
+        playerCard.addView(crossfadeRow)
+
         // Вспомогательные кнопки: ручной файл + полный стоп фона
         val utilityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -729,24 +782,37 @@ class MainActivity : Activity(), PlaybackService.Listener {
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { rightMargin = dp(4) }
-            setOnClickListener { showRadioSection(catalog = false) }
+            setOnClickListener { showRadioSection(RADIO_MY) }
         }
         radioCatalogBtn = Button(this).apply {
-            text = "КАТАЛОГ СТАНЦИЙ"
+            text = "КАТАЛОГ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            }
+            setOnClickListener { showRadioSection(RADIO_CATALOG) }
+        }
+        radioKolabBtn = Button(this).apply {
+            text = "KOLAB"
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply { leftMargin = dp(4) }
-            setOnClickListener { showRadioSection(catalog = true) }
+            setOnClickListener { showRadioSection(RADIO_KOLAB) }
         }
         switchRow.addView(radioMyBtn)
         switchRow.addView(radioCatalogBtn)
+        switchRow.addView(radioKolabBtn)
         container.addView(switchRow)
 
         myStreamsSection = buildMyStreamsSection()
         catalogSection = buildCatalogSection()
+        kolabSection = buildKolabSection()
         container.addView(myStreamsSection)
         container.addView(catalogSection)
-        showRadioSection(catalog = false)
+        container.addView(kolabSection)
+        showRadioSection(RADIO_MY)
         return container
     }
 
@@ -977,10 +1043,126 @@ class MainActivity : Activity(), PlaybackService.Listener {
         return container
     }
 
-    private fun showRadioSection(catalog: Boolean) {
-        myStreamsSection.visibility = if (catalog) View.GONE else View.VISIBLE
+    private fun buildKolabSection(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(TextView(this).apply {
+            text = "РАДИО KOLAB"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#00F0FF"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        head.addView(Button(this).apply {
+            text = "ОБНОВИТЬ"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8D2EC"))
+            background = pillDrawable("#1B2033", "#2D3654", 10)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
+            setOnClickListener { loadKolab() }
+        })
+        container.addView(head)
+        kolabStatusView = TextView(this).apply {
+            text = "Эфиры по расписанию и сеты резидентов KOLAB."
+            textSize = 12f
+            setTextColor(Color.parseColor("#8A94B0"))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        container.addView(kolabStatusView)
+        kolabAdapter = MediaListAdapter()
+        container.addView(ListView(this).apply {
+            divider = null
+            dividerHeight = dp(6)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            adapter = kolabAdapter
+            setOnItemClickListener { _, _, position, _ -> playKolabEntry(position) }
+        })
+        return container
+    }
+
+    /** Загружает эфир, расписание и сеты из облака KOLAB. */
+    private fun loadKolab() {
+        val requestId = ++kolabRequestId
+        kolabStatusView.text = "Загружаем радио KOLAB..."
+        ioExecutor.execute {
+            val now = System.currentTimeMillis()
+            val result = runCatching { kolabRadio.shows(now) to kolabRadio.sets() }
+            uiHandler.post {
+                if (requestId != kolabRequestId || isDestroyed) return@post
+                result.onSuccess { (shows, sets) ->
+                    kolabLoaded = true
+                    val live: List<Pair<MediaItem, KolabSet?>> = KolabRadio.onAir(shows, now).mapNotNull { show -> show.toMediaItem()?.let { it.copy(title = "● В ЭФИРЕ: ${it.title}") to null } }
+                    val setRows: List<Pair<MediaItem, KolabSet?>> = sets.map { set ->
+                        MediaItem(set.id.hashCode().toLong(), set.title, "Сет • ${set.owner}", "kolab-set:${set.audioPath}", 0, false) to set
+                    }
+                    kolabEntries = live + setRows
+                    kolabAdapter.submitList(kolabEntries.map { it.first })
+                    val next = KolabRadio.upcoming(shows, now, 3)
+                    val fmt = java.text.SimpleDateFormat("d MMM, HH:mm", Locale("ru"))
+                    val lines = mutableListOf<String>()
+                    lines += if (live.isEmpty()) "Сейчас прямого эфира нет." else "Прямой эфир идёт, нажмите, чтобы слушать."
+                    if (next.isNotEmpty()) {
+                        lines += "Далее: " + next.joinToString("; ") { "${fmt.format(java.util.Date(it.startsAtMs))} ${it.title} (${it.host})" }
+                    }
+                    lines += if (sets.isEmpty()) "Публичных сетов пока нет." else "Сеты резидентов: ${sets.size}. Нажмите сет, чтобы слушать."
+                    kolabStatusView.text = lines.joinToString("\n")
+                }.onFailure {
+                    Log.w(TAG, "loadKolab: облако KOLAB недоступно", it)
+                    kolabStatusView.text = "Радио KOLAB недоступно. Проверьте интернет и нажмите «Обновить»."
+                }
+            }
+        }
+    }
+
+    /** Эфир играет сразу; сеты получают подписанные ссылки в фоне и встают в очередь подряд. */
+    private fun playKolabEntry(position: Int) {
+        val entry = kolabEntries.getOrNull(position) ?: return
+        val set = entry.second
+        if (set == null) {
+            playbackService?.playSingle(entry.first)
+            switchTab(0)
+            return
+        }
+        val sets = kolabEntries.mapNotNull { it.second }
+        val start = sets.indexOf(set).coerceAtLeast(0)
+        kolabStatusView.text = "Открываем «${set.title}»..."
+        ioExecutor.execute {
+            // Первый сет подписываем обязательно, остальные — сколько получится
+            val result = runCatching {
+                val first = kolabRadio.setToMediaItem(set)
+                val rest = sets.drop(start + 1).mapNotNull { runCatching { kolabRadio.setToMediaItem(it) }.getOrNull() }
+                listOf(first) + rest
+            }
+            uiHandler.post {
+                if (isDestroyed) return@post
+                result.onSuccess { items ->
+                    playbackService?.playQueue(items, 0)
+                    kolabStatusView.text = "Играет сет «${set.title}»"
+                    switchTab(0)
+                }.onFailure {
+                    Log.w(TAG, "playKolabEntry: не удалось открыть сет", it)
+                    kolabStatusView.text = "Не удалось открыть сет. Проверьте интернет."
+                }
+            }
+        }
+    }
+
+    private fun showRadioSection(section: Int) {
+        val catalog = section == RADIO_CATALOG
+        myStreamsSection.visibility = if (section == RADIO_MY) View.VISIBLE else View.GONE
         catalogSection.visibility = if (catalog) View.VISIBLE else View.GONE
-        listOf(radioMyBtn to !catalog, radioCatalogBtn to catalog).forEach { (btn, active) ->
+        kolabSection.visibility = if (section == RADIO_KOLAB) View.VISIBLE else View.GONE
+        if (section == RADIO_KOLAB && !kolabLoaded) loadKolab()
+        listOf(radioMyBtn to (section == RADIO_MY), radioCatalogBtn to catalog, radioKolabBtn to (section == RADIO_KOLAB)).forEach { (btn, active) ->
             btn.setTextColor(Color.parseColor(if (active) "#0A0B10" else "#C8D2EC"))
             btn.background = if (active) pillDrawable("#FF2A85", "#FF2A85", 10) else pillDrawable("#1B2033", "#2D3654", 10)
         }
@@ -1533,7 +1715,11 @@ class MainActivity : Activity(), PlaybackService.Listener {
             titleTv.setTextColor(if (isCurrent) Color.parseColor("#00F0FF") else Color.WHITE)
             artistTv.text = item.artist
             artistTv.setTextColor(Color.parseColor("#8A94B0"))
-            durTv.text = if (item.isStream) "LIVE" else formatTime(item.durationMs)
+            durTv.text = when {
+                item.isStream -> "LIVE"
+                item.durationMs <= 0 -> "—"
+                else -> formatTime(item.durationMs)
+            }
             durTv.setTextColor(
                 if (isCurrent || item.isStream) Color.parseColor("#FF2A85")
                 else Color.parseColor("#8A94B0")
