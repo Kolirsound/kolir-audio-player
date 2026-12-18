@@ -13,7 +13,7 @@ android {
         targetSdk = 34
         // В CI номер версии растёт с каждой сборкой, поэтому новый APK всегда ставится поверх старого
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0) + 100
-        versionName = "1.3"
+        versionName = "1.4"
     }
 
     signingConfigs {

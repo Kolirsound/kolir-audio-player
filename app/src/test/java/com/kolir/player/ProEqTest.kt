@@ -205,4 +205,20 @@ class ProEqTest {
         }
         assertEquals(-6.0, 20 * log10(outRms / inRms), 0.3)
     }
+
+    @Test
+    fun soundCodeCarriesSettingsAiAndPresetForTheStudio() {
+        val club = ProEqSettings.PRESETS.first { it.first == "CLUB 128" }.second
+        val code = club.soundCode("CLUB 128", listOf(1.234f, -0.5f, 0f, 9f, 2f))
+        val o = org.json.JSONObject(code)
+        assertEquals("CLUB 128", o.getString("preset"))
+        val ai = o.getJSONArray("ai")
+        assertEquals(5, ai.length())
+        assertEquals(1.23, ai.getDouble(0), 1e-9)
+        assertEquals(6.0, ai.getDouble(3), 1e-9)
+        assertEquals("LOW_SHELF", o.getJSONArray("bands").getJSONObject(1).getString("type"))
+        val back = ProEqSettings.fromJson(code)
+        assertNotNull(back)
+        assertTrue(back!!.sameCurveAs(club))
+    }
 }
