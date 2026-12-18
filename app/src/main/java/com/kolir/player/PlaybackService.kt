@@ -15,7 +15,10 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -45,8 +48,12 @@ class PlaybackService : MediaSessionService() {
         /** Если второй плеер не заиграл за это время, переход делаем обычным, без кроссфейда. */
         private const val TAIL_START_TIMEOUT_MS = 1_500L
 
-        /** Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток. */
-        const val MAX_STREAM_RECONNECTS = 5
+        /**
+         * Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток.
+         * Паузы 1, 2, 4, 8, потом по 15 с: 45 попыток — это около 10 минут плохой сети
+         * (раньше было 5 попыток, около 30 с, после чего радио замолкало насовсем).
+         */
+        const val MAX_STREAM_RECONNECTS = 45
     }
 
     interface Listener {
@@ -236,6 +243,19 @@ class PlaybackService : MediaSessionService() {
 
     private fun now() = System.currentTimeMillis()
 
+    /** Сеть вернулась (например, Wi-Fi ↔ мобильная): не ждём паузу, переподключаем поток сразу. */
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            mainHandler.post {
+                val task = pendingReconnect ?: return@post
+                if (!isReconnecting) return@post
+                logEvent(PlaybackLog.Kind.INFO, "сеть появилась (${networkLabel()}), переподключаем сразу")
+                mainHandler.removeCallbacks(task)
+                task.run()
+            }
+        }
+    }
+
     /** Тип сети на момент события: обрывы часто совпадают с переходом Wi-Fi ↔ мобильная сеть. */
     @Suppress("DEPRECATION")
     private fun networkLabel(): String = runCatching {
@@ -410,7 +430,17 @@ class PlaybackService : MediaSessionService() {
                 .build()
         }
 
+        // Сеть для потоков: разрешаем переход http ↔ https при редиректе (многие станции так делают,
+        // а по умолчанию ExoPlayer такой редирект считает ошибкой), даём мобильной сети больше времени
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setUserAgent("KOLIR-Player/1.4 (Android)")
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+
         player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -428,6 +458,10 @@ class PlaybackService : MediaSessionService() {
         player.addListener(playerListener)
 
         mediaSession = MediaSession.Builder(this, player).build()
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .registerDefaultNetworkCallback(networkCallback)
+        }.onFailure { Log.w(TAG, "Не удалось подписаться на смену сети", it) }
 
         // ExoPlayer создаёт аудиосессию сразу, поэтому эффекты можно подключить до первого трека
         dspEngine.attachToSession(player.audioSessionId)
@@ -449,6 +483,10 @@ class PlaybackService : MediaSessionService() {
         mainHandler.removeCallbacks(crossfadeTick)
         mainHandler.removeCallbacks(logSave)
         saveLog()
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
+        }
         releaseTail()
         dspEngine.releaseEffects()
         mediaSession?.run {
@@ -651,7 +689,7 @@ class PlaybackService : MediaSessionService() {
             isReconnecting = false
             reconnectAttempts = 0
             notifyError("Поток недоступен: попытки переподключения исчерпаны")
-            logEvent(PlaybackLog.Kind.GIVE_UP, "$MAX_STREAM_RECONNECTS попыток без звука • ${networkLabel()}")
+            logEvent(PlaybackLog.Kind.GIVE_UP, "$MAX_STREAM_RECONNECTS попыток (~10 мин) без звука • ${networkLabel()}")
             return false
         }
         val delayMs = SpectrumMath.reconnectDelayMs(reconnectAttempts)
