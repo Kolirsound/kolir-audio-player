@@ -657,7 +657,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#00F0FF"))
             background = pillDrawable("#101626", "#1F3950", 10)
-            layoutParams = LinearLayout.LayoutParams(0, dp(38), 2f).apply { rightMargin = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.5f).apply { rightMargin = dp(6) }
             setOnClickListener { openAudioPicker() }
         }
         val stopBgBtn = Button(this).apply {
@@ -669,7 +669,18 @@ class MainActivity : Activity(), PlaybackService.Listener {
             layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
             setOnClickListener { playbackService?.stopPlaybackAndForeground() }
         }
+        val logBtn = Button(this).apply {
+            text = "ЖУРНАЛ"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FFD166"))
+            background = pillDrawable("#1E1B12", "#4A3F20", 10)
+            contentDescription = "Журнал эфира: обрывы и переподключения"
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+            setOnClickListener { showPlaybackLog() }
+        }
         utilityRow.addView(manualPickBtn)
+        utilityRow.addView(logBtn)
         utilityRow.addView(stopBgBtn)
         playerCard.addView(utilityRow)
         root.addView(playerCard)
@@ -1457,6 +1468,44 @@ class MainActivity : Activity(), PlaybackService.Listener {
             androidx.media3.common.Player.REPEAT_MODE_OFF -> "БЕЗ ПОВТОРА"
             else -> "ПОВТОР ВСЁ"
         }
+    }
+
+    /** Журнал эфира: обрывы, буферизация, ошибки и переподключения, новые сверху. */
+    private fun showPlaybackLog() {
+        val service = playbackService ?: return
+        val text = service.playbackLogText()
+        val summary = service.playbackLogSummary()
+        val body = TextView(this).apply {
+            this.text = summary + "\n\n" + text
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#C8D2EC"))
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val scroll = ScrollView(this).apply { addView(body) }
+        val report = "KOLIR Player — журнал эфира\n$summary\n\n$text"
+        AlertDialog.Builder(this)
+            .setTitle("Журнал эфира")
+            .setView(scroll)
+            .setPositiveButton("Поделиться") { _, _ ->
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "KOLIR Player: журнал эфира")
+                    putExtra(Intent.EXTRA_TEXT, report)
+                }
+                startActivity(Intent.createChooser(send, "Отправить журнал"))
+            }
+            .setNeutralButton("Копировать") { _, _ ->
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("KOLIR log", report))
+                Toast.makeText(this, "Журнал скопирован", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Очистить") { _, _ ->
+                service.clearPlaybackLog()
+                Toast.makeText(this, "Журнал очищен", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun showQueueDialog() {
