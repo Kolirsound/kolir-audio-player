@@ -15,7 +15,10 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -39,12 +42,18 @@ class PlaybackService : MediaSessionService() {
         private const val KEY_QUEUE = "queue_snapshot"
         private const val SAVE_INTERVAL_MS = 15_000L
         private const val KEY_CROSSFADE = "crossfade_sec"
+        private const val KEY_LOG = "playback_log"
+        private const val LOG_SAVE_DELAY_MS = 2_000L
         private const val CROSSFADE_TICK_MS = 50L
         /** Если второй плеер не заиграл за это время, переход делаем обычным, без кроссфейда. */
         private const val TAIL_START_TIMEOUT_MS = 1_500L
 
-        /** Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток. */
-        const val MAX_STREAM_RECONNECTS = 5
+        /**
+         * Сколько раз подряд пытаемся переподключить оборвавшийся онлайн-поток.
+         * Паузы 1, 2, 4, 8, потом по 15 с: 45 попыток — это около 10 минут плохой сети
+         * (раньше было 5 попыток, около 30 с, после чего радио замолкало насовсем).
+         */
+        const val MAX_STREAM_RECONNECTS = 45
     }
 
     interface Listener {
@@ -224,6 +233,71 @@ class PlaybackService : MediaSessionService() {
 
     private var crossfadeAdvancing = false
 
+    // ==================== ЖУРНАЛ ЭФИРА ====================
+
+    private lateinit var playbackLog: PlaybackLog
+    private var stallStartedAt = 0L
+    private var itemStartedAt = 0L
+    private var wasReady = false
+    private val logSave = Runnable { saveLog() }
+
+    private fun now() = System.currentTimeMillis()
+
+    /** Сеть вернулась (например, Wi-Fi ↔ мобильная): не ждём паузу, переподключаем поток сразу. */
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            mainHandler.post {
+                val task = pendingReconnect ?: return@post
+                if (!isReconnecting) return@post
+                logEvent(PlaybackLog.Kind.INFO, "сеть появилась (${networkLabel()}), переподключаем сразу")
+                mainHandler.removeCallbacks(task)
+                task.run()
+            }
+        }
+    }
+
+    /** Тип сети на момент события: обрывы часто совпадают с переходом Wi-Fi ↔ мобильная сеть. */
+    @Suppress("DEPRECATION")
+    private fun networkLabel(): String = runCatching {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val info = cm.activeNetworkInfo
+        when {
+            info == null || !info.isConnected -> "нет сети"
+            info.type == android.net.ConnectivityManager.TYPE_WIFI -> "Wi-Fi"
+            info.type == android.net.ConnectivityManager.TYPE_MOBILE -> "моб. сеть ${info.subtypeName}".trim()
+            else -> info.typeName
+        }
+    }.getOrDefault("сеть ?")
+
+    private fun logEvent(kind: PlaybackLog.Kind, detail: String = "", item: MediaItem? = currentItem) {
+        if (!::playbackLog.isInitialized) return
+        playbackLog.add(now(), kind, item?.title ?: "—", detail)
+        mainHandler.removeCallbacks(logSave)
+        mainHandler.postDelayed(logSave, LOG_SAVE_DELAY_MS)
+    }
+
+    private fun saveLog() {
+        if (!::playbackLog.isInitialized) return
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_LOG, playbackLog.toJson()).apply()
+    }
+
+    fun playbackLogText(): String = if (::playbackLog.isInitialized) playbackLog.toText() else ""
+
+    fun playbackLogSummary(): String {
+        if (!::playbackLog.isInitialized) return ""
+        val hour = 3_600_000L
+        val stalls = playbackLog.countSince(now(), hour, PlaybackLog.Kind.STALL)
+        val errors = playbackLog.countSince(now(), hour, PlaybackLog.Kind.ERROR, PlaybackLog.Kind.GIVE_UP)
+        val reconnects = playbackLog.countSince(now(), hour, PlaybackLog.Kind.RECONNECT)
+        return "За час: буферизаций $stalls, ошибок $errors, переподключений $reconnects. Сейчас: ${networkLabel()}."
+    }
+
+    fun clearPlaybackLog() {
+        if (!::playbackLog.isInitialized) return
+        playbackLog.clear()
+        saveLog()
+    }
+
     private val periodicSave = object : Runnable {
         override fun run() {
             saveQueue()
@@ -250,6 +324,20 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onMediaItemTransition(mediaItem: ExoMediaItem?, reason: Int) {
+            val item = mediaItem?.localConfiguration?.tag as? MediaItem
+            if (item != null) {
+                val why = when (reason) {
+                    Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> "автопереход"
+                    Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> "выбор"
+                    Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT -> "повтор"
+                    else -> "новая очередь"
+                }
+                val src = if (item.isStream) PlaybackLog.hostOf(item.uriString) else "файл"
+                logEvent(PlaybackLog.Kind.PLAY, "$src • $why • ${networkLabel()}", item)
+                itemStartedAt = now()
+                wasReady = false
+                stallStartedAt = 0L
+            }
             // Переход на другой элемент отменяет переподключение к предыдущему потоку
             cancelReconnect()
             // Ручной переход во время кроссфейда обрывает его; автопереход самого кроссфейда — нет
@@ -259,7 +347,38 @@ class PlaybackService : MediaSessionService() {
             saveQueue()
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) return
+            // Пауза не от пользователя — главный подозреваемый, когда «радио само выключилось»
+            val why = when (reason) {
+                Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "забрал звук: звонок или другое приложение"
+                Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "отключились наушники или Bluetooth"
+                Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "пауза с гарнитуры, часов или шторки"
+                Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "конец элемента"
+                else -> "пауза"
+            }
+            logEvent(PlaybackLog.Kind.PAUSE, why)
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            when (playbackState) {
+                Player.STATE_BUFFERING -> if (wasReady && player.playWhenReady && stallStartedAt == 0L) {
+                    stallStartedAt = now()
+                    logEvent(PlaybackLog.Kind.STALL, "поток прервался, буферизация • ${networkLabel()}")
+                }
+                Player.STATE_READY -> {
+                    if (!wasReady) {
+                        wasReady = true
+                        logEvent(PlaybackLog.Kind.READY, "старт за ${PlaybackLog.formatDuration(now() - itemStartedAt)}")
+                    } else if (stallStartedAt != 0L) {
+                        logEvent(PlaybackLog.Kind.RESUME, "звук вернулся через ${PlaybackLog.formatDuration(now() - stallStartedAt)}")
+                    }
+                    stallStartedAt = 0L
+                }
+                Player.STATE_ENDED -> if (currentItem?.isStream == true) {
+                    logEvent(PlaybackLog.Kind.ENDED, "сервер закрыл поток • ${networkLabel()}")
+                }
+            }
             // У живого потока «конец» означает обрыв соединения
             if (playbackState == Player.STATE_ENDED && currentItem?.isStream == true) {
                 scheduleStreamReconnect()
@@ -269,6 +388,11 @@ class PlaybackService : MediaSessionService() {
         override fun onPlayerError(error: PlaybackException) {
             val item = currentItem
             Log.w(TAG, "Ошибка воспроизведения: ${error.errorCodeName}", error)
+            val cause = error.cause?.let { it.javaClass.simpleName + (it.message?.let { m -> ": " + m.take(80) } ?: "") } ?: ""
+            logEvent(PlaybackLog.Kind.ERROR, listOf(error.errorCodeName, cause, networkLabel()).filter { it.isNotBlank() }.joinToString(" • "))
+            wasReady = false
+            stallStartedAt = 0L
+            itemStartedAt = now()
             if (item?.isStream == true && scheduleStreamReconnect()) {
                 notifyListener()
                 return
@@ -290,6 +414,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         dspEngine = AudioDspEngine(this)
+        playbackLog = PlaybackLog.fromJson(getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LOG, null))
 
         // Профессиональный эквалайзер KOLIR встроен в звуковой тракт ExoPlayer
         val eqProcessor = KolirEqAudioProcessor(dspEngine.dsp)
@@ -305,7 +430,17 @@ class PlaybackService : MediaSessionService() {
                 .build()
         }
 
+        // Сеть для потоков: разрешаем переход http ↔ https при редиректе (многие станции так делают,
+        // а по умолчанию ExoPlayer такой редирект считает ошибкой), даём мобильной сети больше времени
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+            .setUserAgent("KOLIR-Player/1.4 (Android)")
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+
         player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -323,6 +458,10 @@ class PlaybackService : MediaSessionService() {
         player.addListener(playerListener)
 
         mediaSession = MediaSession.Builder(this, player).build()
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .registerDefaultNetworkCallback(networkCallback)
+        }.onFailure { Log.w(TAG, "Не удалось подписаться на смену сети", it) }
 
         // ExoPlayer создаёт аудиосессию сразу, поэтому эффекты можно подключить до первого трека
         dspEngine.attachToSession(player.audioSessionId)
@@ -342,6 +481,12 @@ class PlaybackService : MediaSessionService() {
         cancelReconnect()
         mainHandler.removeCallbacks(periodicSave)
         mainHandler.removeCallbacks(crossfadeTick)
+        mainHandler.removeCallbacks(logSave)
+        saveLog()
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
+        }
         releaseTail()
         dspEngine.releaseEffects()
         mediaSession?.run {
@@ -544,6 +689,7 @@ class PlaybackService : MediaSessionService() {
             isReconnecting = false
             reconnectAttempts = 0
             notifyError("Поток недоступен: попытки переподключения исчерпаны")
+            logEvent(PlaybackLog.Kind.GIVE_UP, "$MAX_STREAM_RECONNECTS попыток (~10 мин) без звука • ${networkLabel()}")
             return false
         }
         val delayMs = SpectrumMath.reconnectDelayMs(reconnectAttempts)
@@ -562,6 +708,7 @@ class PlaybackService : MediaSessionService() {
         pendingReconnect = task
         mainHandler.postDelayed(task, delayMs)
         Log.i(TAG, "Переподключение потока через $delayMs мс (попытка $reconnectAttempts)")
+        logEvent(PlaybackLog.Kind.RECONNECT, "попытка $reconnectAttempts из $MAX_STREAM_RECONNECTS через ${PlaybackLog.formatDuration(delayMs)}")
         return true
     }
 
