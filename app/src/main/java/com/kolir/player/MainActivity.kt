@@ -139,6 +139,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
     // Кроссфейд
     private lateinit var crossfadeLabel: TextView
     private lateinit var crossfadeSeek: SeekBar
+    private lateinit var bufferBtn: Button
 
     // Радио KOLAB
     private val kolabRadio = KolabRadio()
@@ -174,6 +175,10 @@ class MainActivity : Activity(), PlaybackService.Listener {
                     timeCurrentView.text = formatTime(pos)
                     timeTotalView.text = formatTime(dur)
                 }
+            }
+            if (service != null) {
+                val label = service.bufferMode.label(service.streamReserveMs())
+                if (bufferBtn.text.toString() != label) bufferBtn.text = label
             }
             uiHandler.postDelayed(this, 300L)
         }
@@ -683,6 +688,39 @@ class MainActivity : Activity(), PlaybackService.Listener {
         utilityRow.addView(logBtn)
         utilityRow.addView(stopBgBtn)
         playerCard.addView(utilityRow)
+
+        // Радио: запас звука на случай обрыва и защита от остановки системой
+        val radioRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        bufferBtn = Button(this).apply {
+            text = BufferMode.NORMAL.label(null)
+            setPadding(dp(4), 0, dp(4), 0)
+            textSize = 11f
+            maxLines = 1
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8D2EC"))
+            background = pillDrawable("#101626", "#1F3950", 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1.5f).apply { rightMargin = dp(6) }
+            setOnClickListener { showBufferDialog() }
+        }
+        val backgroundBtn = Button(this).apply {
+            text = "РАБОТА В ФОНЕ"
+            textSize = 11f
+            maxLines = 1
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#C8D2EC"))
+            background = pillDrawable("#101626", "#1F3950", 10)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+            setOnClickListener { showBackgroundDialog() }
+        }
+        radioRow.addView(bufferBtn)
+        radioRow.addView(backgroundBtn)
+        playerCard.addView(radioRow)
         root.addView(playerCard)
 
         // Профессиональный эквалайзер KOLIR
@@ -1505,6 +1543,65 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 service.clearPlaybackLog()
                 Toast.makeText(this, "Журнал очищен", Toast.LENGTH_SHORT).show()
             }
+            .show()
+    }
+
+    /** Запас для радио: длиннее запас — длиннее обрыв, который не слышно, но дольше включение. */
+    private fun showBufferDialog() {
+        val service = playbackService ?: return
+        val modes = BufferMode.entries
+        val titles = modes.map {
+            if (it == BufferMode.NORMAL) "Обычный: станция включается быстро"
+            else "${it.seconds} секунд: включение может занять до ${it.seconds} с"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Запас радио на случай обрыва")
+            .setSingleChoiceItems(titles, service.bufferMode.ordinal) { dialog, which ->
+                service.setBufferMode(modes[which])
+                dialog.dismiss()
+                if (service.currentItem?.isStream == true && service.isPlaying()) {
+                    Toast.makeText(this, "Запас изменится, когда включите станцию заново", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Закрыть", null)
+            .show()
+    }
+
+    /** Настройки батареи, совет для марки телефона и согласие на отчёты об обрывах. */
+    private fun showBackgroundDialog() {
+        val service = playbackService ?: return
+        val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        body.addView(TextView(this).apply {
+            text = BackgroundGuide.status(service.isBatteryExempt(), pm.isPowerSaveMode) +
+                "\n\n" + BackgroundGuide.tip(Build.MANUFACTURER)
+            textSize = 14f
+        })
+        body.addView(android.widget.CheckBox(this).apply {
+            text = "Отправлять KOLAB отчёты об обрывах: адрес сервера станции, вид и длительность сбоя, тип сети, " +
+                "модель телефона, версии Android и плеера, случайный номер установки. Без имени и ссылок."
+            textSize = 13f
+            isChecked = service.reportsEnabled
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+            setOnCheckedChangeListener { _, on -> service.setReportsEnabled(on) }
+        })
+        AlertDialog.Builder(this)
+            .setTitle("Радио в фоне")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("Настройки приложения") { _, _ ->
+                runCatching {
+                    startActivity(
+                        Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                    )
+                }.onFailure { Toast.makeText(this, "Откройте настройки телефона вручную", Toast.LENGTH_LONG).show() }
+            }
+            .setNegativeButton("Закрыть", null)
             .show()
     }
 

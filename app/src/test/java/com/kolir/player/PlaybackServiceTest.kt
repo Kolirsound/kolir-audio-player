@@ -1,0 +1,157 @@
+// Copyright (c) 2026 KOLAB. All rights reserved.
+package com.kolir.player
+
+import android.content.Intent
+import android.os.Looper
+import android.os.PowerManager
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ServiceController
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import java.net.ServerSocket
+import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+
+/** Сервис целиком, с настоящим ExoPlayer и станцией на локальном порту. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class PlaybackServiceTest {
+
+    private lateinit var controller: ServiceController<PlaybackService>
+    private val service get() = controller.get()
+    private val sockets = CopyOnWriteArrayList<AutoCloseable>()
+
+    @Before
+    fun setUp() {
+        controller = Robolectric.buildService(PlaybackService::class.java).create()
+    }
+
+    @After
+    fun tearDown() {
+        controller.destroy()
+        sockets.forEach { it.close() }
+    }
+
+    private fun station(port: Int) =
+        MediaItem(1, "Тест", "Радио", "http://127.0.0.1:$port/live", 0, isStream = true)
+
+    /** Порт, на котором никто не слушает: соединение сразу отвергается. */
+    private fun deadPort(): Int = ServerSocket(0).use { it.localPort }
+
+    /** Станция приняла соединение и замолчала. */
+    private fun silentPort(): Int {
+        val server = ServerSocket(0).also { sockets.add(it) }
+        thread(isDaemon = true) {
+            runCatching {
+                while (true) {
+                    val s = server.accept().also { sockets.add(it) }
+                    s.getOutputStream().apply {
+                        write("HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n".toByteArray())
+                        flush()
+                    }
+                }
+            }
+        }
+        return server.localPort
+    }
+
+    /** ExoPlayer работает в своём потоке, поэтому ждём по-настоящему и прокручиваем главный поток. */
+    private fun waitFor(what: String, stepMs: Long = 0, done: () -> Boolean) {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (!done()) {
+            assertTrue("не дождались: $what\n${service.playbackLogText()}", System.nanoTime() < deadline)
+            if (stepMs > 0) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(stepMs))
+            else shadowOf(Looper.getMainLooper()).idle()
+            Thread.sleep(5)
+        }
+    }
+
+    /** Своя блокировка, а не та, которую держит сам ExoPlayer. */
+    private fun reconnectLockHeld(): Boolean =
+        ReflectionHelpers.getField<PowerManager.WakeLock>(service, "wakeLock").isHeld
+
+    private fun playDeadStation() {
+        service.playSingle(station(deadPort()))
+        waitFor("переподключение", stepMs = 100) { service.isReconnecting }
+    }
+
+    @Test
+    fun phoneIsKeptAwakeWhileReconnecting() {
+        playDeadStation()
+        assertTrue(reconnectLockHeld())
+    }
+
+    @Test
+    fun lockIsReleasedAfterFifteenMinutesWithoutSound() {
+        playDeadStation()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(16))
+        assertFalse(reconnectLockHeld())
+    }
+
+    @Test
+    fun pauseFromNotificationStopsReconnecting() {
+        playDeadStation()
+        service.pause()
+        waitFor("отмена") { !service.isReconnecting }
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30))
+        assertFalse(service.isReconnecting)
+        assertFalse(service.isPreparing)
+        assertFalse(reconnectLockHeld())
+    }
+
+    @Test
+    fun silentStationIsReconnectedByWatchdog() {
+        service.playSingle(station(silentPort()))
+        waitFor("сторож", stepMs = 200) { service.playbackLogText().contains(PlaybackLog.Kind.WATCHDOG.label) }
+        assertTrue(service.isReconnecting)
+    }
+
+    @Test
+    fun swipingTheAppAwayDoesNotStopReconnecting() {
+        playDeadStation()
+        service.onTaskRemoved(Intent())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(service.isReconnecting)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun stopButtonStopsEverything() {
+        playDeadStation()
+        service.stopPlaybackAndForeground()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(service.isReconnecting)
+        assertFalse(reconnectLockHeld())
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun chosenReserveIsRemembered() {
+        service.setBufferMode(BufferMode.S30)
+        controller.destroy()
+        controller = Robolectric.buildService(PlaybackService::class.java).create()
+        assertEquals(BufferMode.S30, service.bufferMode)
+    }
+
+    @Test
+    fun reportsAreOffUntilTheUserAgrees() {
+        assertFalse(service.reportsEnabled)
+        playDeadStation()
+        assertEquals(0, service.pendingReports)
+        service.setReportsEnabled(true)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        waitFor("отчёт", stepMs = 200) { service.pendingReports > 0 }
+        service.setReportsEnabled(false)
+        assertEquals(0, service.pendingReports)
+    }
+}

@@ -24,6 +24,7 @@ class PlaybackLog(private val capacity: Int = DEFAULT_CAPACITY) {
         GIVE_UP("СДАЛСЯ"),
         ENDED("КОНЕЦ"),
         PAUSE("ПАУЗА"),
+        WATCHDOG("СТОРОЖ"),
         INFO("ИНФО")
     }
 

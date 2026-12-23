@@ -2,10 +2,13 @@ package com.kolir.player
 
 import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.os.Binder
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -54,6 +57,18 @@ class PlaybackService : MediaSessionService() {
          * (раньше было 5 попыток, около 30 с, после чего радио замолкало насовсем).
          */
         const val MAX_STREAM_RECONNECTS = 45
+
+        private const val RECONNECT_LOCK_TAG = "KolirPlayer:reconnect"
+        /** Дольше не держим телефон без сна: сеть, которой нет 15 минут, садит батарею впустую. */
+        private const val RECONNECT_LOCK_MS = 15 * 60_000L
+        private const val WATCHDOG_TICK_MS = 1_000L
+
+        private const val KEY_BUFFER = "stream_buffer_sec"
+        private const val KEY_REPORTS_ON = "reports_enabled"
+        private const val KEY_REPORTS_QUEUE = "reports_queue"
+        private const val KEY_INSTALL_ID = "reports_install_id"
+        private const val REPORTS_SEND_DELAY_MS = 30_000L
+        private const val REPORTS_RETRY_MS = 15 * 60_000L
     }
 
     interface Listener {
@@ -79,6 +94,199 @@ class PlaybackService : MediaSessionService() {
         private set
     private var reconnectAttempts: Int = 0
     private var pendingReconnect: Runnable? = null
+
+    // ==================== ЗАПАС ПОТОКА ====================
+
+    private val loadControl = StreamLoadControl()
+
+    val bufferMode: BufferMode
+        get() = loadControl.mode
+
+    /** Новый запас действует со следующего запуска станции: уже играющий эфир не прерываем. */
+    fun setBufferMode(mode: BufferMode) {
+        loadControl.mode = mode
+        prefs().edit().putInt(KEY_BUFFER, mode.seconds).apply()
+    }
+
+    /** Сколько миллисекунд звука уже скачано вперёд; null, если играет не поток. */
+    fun streamReserveMs(): Long? =
+        if (currentItem?.isStream == true && player.playbackState != Player.STATE_IDLE) player.totalBufferedDuration else null
+
+    // ==================== ЗАЩИТА ОТ СНА ====================
+    // ExoPlayer отпускает свои блокировки, как только поток оборвался, и таймер переподключения
+    // на спящем телефоне не срабатывает. Поэтому на время переподключения держим собственные.
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val locksTimeout = Runnable { releaseReconnectLocks() }
+    private var reconnectLocksTaken = false
+
+    private fun takeReconnectLocks() {
+        // Один раз на обрыв: каждая новая попытка не должна продлевать 15 минут
+        if (reconnectLocksTaken) return
+        reconnectLocksTaken = true
+        wakeLock?.acquire(RECONNECT_LOCK_MS)
+        runCatching { wifiLock?.acquire() }.onFailure { Log.w(TAG, "Wi-Fi lock недоступен", it) }
+        mainHandler.postDelayed(locksTimeout, RECONNECT_LOCK_MS)
+    }
+
+    private fun releaseReconnectLocks() {
+        mainHandler.removeCallbacks(locksTimeout)
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wifiLock?.let { if (it.isHeld) it.release() }
+    }
+
+    /** Обрыв закончился: звук вернулся, пользователь остановил радио или попытки исчерпаны. */
+    private fun endReconnect() {
+        isReconnecting = false
+        reconnectAttempts = 0
+        reconnectLocksTaken = false
+        loadControl.recovering = false
+        releaseReconnectLocks()
+    }
+
+    // ==================== СТОРОЖ ПОТОКА ====================
+
+    private val watchdog = StreamWatchdog()
+    private var lastNetwork: android.net.Network? = null
+
+    private val watchdogTick = object : Runnable {
+        override fun run() {
+            if (!shouldWatch()) return
+            checkStream()
+            mainHandler.postDelayed(this, WATCHDOG_TICK_MS)
+        }
+    }
+
+    private fun shouldWatch() = player.playWhenReady && currentItem?.isStream == true
+
+    private fun scheduleWatchdog() {
+        mainHandler.removeCallbacks(watchdogTick)
+        if (shouldWatch()) mainHandler.postDelayed(watchdogTick, WATCHDOG_TICK_MS)
+    }
+
+    private fun checkStream() {
+        val item = currentItem ?: return
+        val state = player.playbackState
+        val verdict = watchdog.check(
+            StreamWatchdog.Sample(
+                nowMs = android.os.SystemClock.elapsedRealtime(),
+                watching = pendingReconnect == null && (state == Player.STATE_BUFFERING || state == Player.STATE_READY),
+                buffering = state == Player.STATE_BUFFERING,
+                playing = player.isPlaying,
+                positionMs = player.currentPosition,
+                bufferedMs = player.bufferedPosition,
+                segmented = isHls(item)
+            )
+        )
+        val why = when (verdict) {
+            StreamWatchdog.Verdict.OK -> return
+            StreamWatchdog.Verdict.NO_DATA -> "данные не приходят"
+            StreamWatchdog.Verdict.FROZEN -> "звук застыл"
+            StreamWatchdog.Verdict.NETWORK_CHANGED -> "сеть сменилась, старое соединение молчит"
+        }
+        logEvent(PlaybackLog.Kind.WATCHDOG, "$why • ${phoneLabel()}")
+        report(PlaybackReports.Kind.WATCHDOG, code = verdict.name)
+        markOutage()
+        wasReady = false
+        itemStartedAt = now()
+        // prepare() действует только из IDLE, поэтому зависшее соединение сначала закрываем
+        player.stop()
+        scheduleStreamReconnect()
+    }
+
+    // ==================== ОТЧЁТЫ О СБОЯХ ====================
+
+    private val reports = PlaybackReports()
+    private val reportsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var reportsSending = false
+    private var reportsRetryAt = 0L
+    /** Когда звук пропал; 0 — звук идёт. */
+    private var outageStartedAt = 0L
+    private val reportsFlush = Runnable { sendReports() }
+
+    val reportsEnabled: Boolean
+        get() = reports.enabled
+
+    val pendingReports: Int
+        get() = reports.size
+
+    /** Согласие на отчёты. При отказе стираем и очередь, и номер установки. */
+    fun setReportsEnabled(enabled: Boolean) {
+        reports.enabled = enabled
+        val edit = prefs().edit().putBoolean(KEY_REPORTS_ON, enabled)
+        if (enabled) {
+            if (prefs().getString(KEY_INSTALL_ID, null) == null) edit.putString(KEY_INSTALL_ID, java.util.UUID.randomUUID().toString())
+        } else {
+            mainHandler.removeCallbacks(reportsFlush)
+            edit.remove(KEY_INSTALL_ID).remove(KEY_REPORTS_QUEUE)
+        }
+        edit.apply()
+    }
+
+    private fun markOutage() {
+        if (outageStartedAt == 0L) outageStartedAt = now()
+    }
+
+    private fun report(kind: PlaybackReports.Kind, durationMs: Long = 0L, code: String = "") {
+        val item = currentItem ?: return
+        if (!reports.enabled || !item.isStream) return
+        reports.add(now(), kind, item.uriString, durationMs, code, networkLabel())
+        saveReports()
+        mainHandler.removeCallbacks(reportsFlush)
+        mainHandler.postDelayed(reportsFlush, REPORTS_SEND_DELAY_MS)
+    }
+
+    private fun saveReports() {
+        if (reports.enabled) prefs().edit().putString(KEY_REPORTS_QUEUE, reports.toJson()).apply()
+    }
+
+    private fun sendReports() {
+        val installId = prefs().getString(KEY_INSTALL_ID, null) ?: return
+        val batch = reports.batch()
+        if (!reports.enabled || reportsSending || batch.isEmpty()) return
+        if (android.os.SystemClock.elapsedRealtime() < reportsRetryAt) return
+        reportsSending = true
+        val body = reports.payload(
+            PlaybackReports.Device(installId, appVersion(), "${Build.MANUFACTURER} ${Build.MODEL}", Build.VERSION.SDK_INT), batch
+        )
+        reportsExecutor.execute {
+            val code = PlaybackReports.post(body)
+            mainHandler.post {
+                reportsSending = false
+                when (reports.onResponse(batch, code)) {
+                    PlaybackReports.Outcome.RETRY_LATER ->
+                        reportsRetryAt = android.os.SystemClock.elapsedRealtime() + REPORTS_RETRY_MS
+                    else -> reportsRetryAt = 0L
+                }
+                saveReports()
+                // Сервис мог закрыться, пока шёл запрос: остаток уйдёт при следующем запуске
+                if (reports.size > 0 && !reportsExecutor.isShutdown) {
+                    val waitMs = if (reportsRetryAt == 0L) REPORTS_SEND_DELAY_MS else REPORTS_RETRY_MS
+                    mainHandler.removeCallbacks(reportsFlush)
+                    mainHandler.postDelayed(reportsFlush, waitMs)
+                }
+            }
+        }
+    }
+
+    private fun appVersion(): String =
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    /** Экран, батарея и запас звука в момент сбоя. */
+    private fun phoneLabel(): String {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return listOf(
+            networkLabel(),
+            "запас ${PlaybackLog.formatDuration(player.totalBufferedDuration.coerceAtLeast(0L))}",
+            BackgroundGuide.logContext(pm.isInteractive, isBatteryExempt(), pm.isPowerSaveMode)
+        ).joinToString(" • ")
+    }
+
+    fun isBatteryExempt(): Boolean =
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
 
     // ==================== КРОССФЕЙД ====================
     // «Хвост» уходящего трека доигрывает отдельный плеер без аудиофокуса и без MediaSession,
@@ -247,8 +455,16 @@ class PlaybackService : MediaSessionService() {
     private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: android.net.Network) {
             mainHandler.post {
-                val task = pendingReconnect ?: return@post
-                if (!isReconnecting) return@post
+                val changed = lastNetwork != null && lastNetwork != network
+                lastNetwork = network
+                val task = pendingReconnect
+                if (task == null || !isReconnecting) {
+                    if (changed && shouldWatch()) {
+                        logEvent(PlaybackLog.Kind.INFO, "сеть сменилась: ${networkLabel()}")
+                        watchdog.onNetworkChanged(android.os.SystemClock.elapsedRealtime())
+                    }
+                    return@post
+                }
                 logEvent(PlaybackLog.Kind.INFO, "сеть появилась (${networkLabel()}), переподключаем сразу")
                 mainHandler.removeCallbacks(task)
                 task.run()
@@ -315,8 +531,7 @@ class PlaybackService : MediaSessionService() {
             if (!isPlaying && fading && player.playbackState != Player.STATE_BUFFERING) cancelCrossfade()
             scheduleCrossfadeTick()
             if (isPlaying) {
-                isReconnecting = false
-                reconnectAttempts = 0
+                endReconnect()
                 mainHandler.postDelayed(periodicSave, SAVE_INTERVAL_MS)
             } else {
                 saveQueue()
@@ -337,7 +552,10 @@ class PlaybackService : MediaSessionService() {
                 itemStartedAt = now()
                 wasReady = false
                 stallStartedAt = 0L
+                outageStartedAt = 0L
             }
+            watchdog.reset()
+            scheduleWatchdog()
             // Переход на другой элемент отменяет переподключение к предыдущему потоку
             cancelReconnect()
             // Ручной переход во время кроссфейда обрывает его; автопереход самого кроссфейда — нет
@@ -348,7 +566,11 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (playWhenReady) return
+            scheduleWatchdog()
+            if (playWhenReady) {
+                setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_AFTER_STOP_OR_ERROR)
+                return
+            }
             // Пауза не от пользователя — главный подозреваемый, когда «радио само выключилось»
             val why = when (reason) {
                 Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "забрал звук: звонок или другое приложение"
@@ -358,25 +580,38 @@ class PlaybackService : MediaSessionService() {
                 else -> "пауза"
             }
             logEvent(PlaybackLog.Kind.PAUSE, why)
+            // Иначе отложенная попытка включила бы радио вопреки паузе
+            cancelReconnect()
+            stallStartedAt = 0L
+            outageStartedAt = 0L
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> if (wasReady && player.playWhenReady && stallStartedAt == 0L) {
                     stallStartedAt = now()
-                    logEvent(PlaybackLog.Kind.STALL, "поток прервался, буферизация • ${networkLabel()}")
+                    logEvent(PlaybackLog.Kind.STALL, "поток прервался, буферизация • ${phoneLabel()}")
+                    markOutage()
                 }
                 Player.STATE_READY -> {
                     if (!wasReady) {
                         wasReady = true
                         logEvent(PlaybackLog.Kind.READY, "старт за ${PlaybackLog.formatDuration(now() - itemStartedAt)}")
                     } else if (stallStartedAt != 0L) {
+                        report(PlaybackReports.Kind.STALL, now() - stallStartedAt)
+                        outageStartedAt = 0L
                         logEvent(PlaybackLog.Kind.RESUME, "звук вернулся через ${PlaybackLog.formatDuration(now() - stallStartedAt)}")
                     }
+                    if (outageStartedAt != 0L) report(PlaybackReports.Kind.RECOVERED, now() - outageStartedAt)
+                    outageStartedAt = 0L
                     stallStartedAt = 0L
                 }
                 Player.STATE_ENDED -> if (currentItem?.isStream == true) {
-                    logEvent(PlaybackLog.Kind.ENDED, "сервер закрыл поток • ${networkLabel()}")
+                    logEvent(PlaybackLog.Kind.ENDED, "сервер закрыл поток • ${phoneLabel()}")
+                    report(PlaybackReports.Kind.ENDED)
+                    markOutage()
+                    wasReady = false
+                    itemStartedAt = now()
                 }
             }
             // У живого потока «конец» означает обрыв соединения
@@ -389,7 +624,9 @@ class PlaybackService : MediaSessionService() {
             val item = currentItem
             Log.w(TAG, "Ошибка воспроизведения: ${error.errorCodeName}", error)
             val cause = error.cause?.let { it.javaClass.simpleName + (it.message?.let { m -> ": " + m.take(80) } ?: "") } ?: ""
-            logEvent(PlaybackLog.Kind.ERROR, listOf(error.errorCodeName, cause, networkLabel()).filter { it.isNotBlank() }.joinToString(" • "))
+            logEvent(PlaybackLog.Kind.ERROR, listOf(error.errorCodeName, cause, phoneLabel()).filter { it.isNotBlank() }.joinToString(" • "))
+            report(PlaybackReports.Kind.ERROR, code = error.errorCodeName)
+            markOutage()
             wasReady = false
             stallStartedAt = 0L
             itemStartedAt = now()
@@ -416,6 +653,18 @@ class PlaybackService : MediaSessionService() {
         dspEngine = AudioDspEngine(this)
         playbackLog = PlaybackLog.fromJson(getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LOG, null))
 
+        loadControl.mode = BufferMode.fromSeconds(prefs().getInt(KEY_BUFFER, 0))
+        reports.enabled = prefs().getBoolean(KEY_REPORTS_ON, false)
+        reports.restore(prefs().getString(KEY_REPORTS_QUEUE, null))
+        if (reports.size > 0) mainHandler.postDelayed(reportsFlush, REPORTS_SEND_DELAY_MS)
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, RECONNECT_LOCK_TAG)
+            .apply { setReferenceCounted(false) }
+        @Suppress("DEPRECATION")
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, RECONNECT_LOCK_TAG)
+            ?.apply { setReferenceCounted(false) }
+
         // Профессиональный эквалайзер KOLIR встроен в звуковой тракт ExoPlayer
         val eqProcessor = KolirEqAudioProcessor(dspEngine.dsp)
         val renderersFactory = object : DefaultRenderersFactory(this) {
@@ -436,11 +685,12 @@ class PlaybackService : MediaSessionService() {
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(15_000)
             .setReadTimeoutMs(20_000)
-            .setUserAgent("KOLIR-Player/1.4 (Android)")
+            .setUserAgent("KOLIR-Player/1.5 (Android)")
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
         player = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+            .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -476,9 +726,23 @@ class PlaybackService : MediaSessionService() {
         return if (intent?.action == null) binder else super.onBind(intent)
     }
 
+    /** Media3 считает оборвавшийся поток остановленным; пока идёт переподключение, foreground нужен. */
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        super.onUpdateNotification(session, startInForegroundRequired || isReconnecting)
+    }
+
+    /** Смахнули приложение: радио, которое ждёт сеть, продолжает работать так же, как играющее. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (shouldWatch() && (isReconnecting || player.playbackState == Player.STATE_BUFFERING)) return
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         saveQueue()
         cancelReconnect()
+        mainHandler.removeCallbacks(watchdogTick)
+        mainHandler.removeCallbacks(reportsFlush)
+        reportsExecutor.shutdown()
         mainHandler.removeCallbacks(periodicSave)
         mainHandler.removeCallbacks(crossfadeTick)
         mainHandler.removeCallbacks(logSave)
@@ -652,10 +916,11 @@ class PlaybackService : MediaSessionService() {
         cancelReconnect()
         saveQueue()
         player.pause()
-        // stop() переводит плеер в IDLE: Media3 убирает шторку и снимает foreground
         player.stop()
+        // Media3 держит шторку и foreground ещё 10 минут после остановки; кнопка «Стоп» убирает их сразу
+        setShowNotificationForIdlePlayer(SHOW_NOTIFICATION_FOR_IDLE_PLAYER_NEVER)
         notifyListener()
-        stopSelf()
+        pauseAllPlayersAndStopSelf()
     }
 
     // ==================== ВНУТРЕННЕЕ ====================
@@ -673,11 +938,13 @@ class PlaybackService : MediaSessionService() {
             .setMediaId(item.key)
             .setTag(item)
             .setMediaMetadata(metadata)
-        if (item.isStream && item.uriString.contains(".m3u8", ignoreCase = true)) {
+        if (isHls(item)) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
         return builder.build()
     }
+
+    private fun isHls(item: MediaItem) = item.isStream && item.uriString.contains(".m3u8", ignoreCase = true)
 
     /**
      * Планирует повторное подключение к оборвавшемуся потоку с нарастающей задержкой.
@@ -686,8 +953,8 @@ class PlaybackService : MediaSessionService() {
     private fun scheduleStreamReconnect(): Boolean {
         val key = currentItem?.key ?: return false
         if (reconnectAttempts >= MAX_STREAM_RECONNECTS) {
-            isReconnecting = false
-            reconnectAttempts = 0
+            endReconnect()
+            report(PlaybackReports.Kind.GIVE_UP, if (outageStartedAt == 0L) 0L else now() - outageStartedAt)
             notifyError("Поток недоступен: попытки переподключения исчерпаны")
             logEvent(PlaybackLog.Kind.GIVE_UP, "$MAX_STREAM_RECONNECTS попыток (~10 мин) без звука • ${networkLabel()}")
             return false
@@ -695,11 +962,14 @@ class PlaybackService : MediaSessionService() {
         val delayMs = SpectrumMath.reconnectDelayMs(reconnectAttempts)
         reconnectAttempts++
         isReconnecting = true
+        loadControl.recovering = true
+        takeReconnectLocks()
         pendingReconnect?.let { mainHandler.removeCallbacks(it) }
         val task = Runnable {
             pendingReconnect = null
             if (isReconnecting && currentItem?.key == key) {
                 // Для живого потока начинаем с «живой» точки, а не с места обрыва
+                watchdog.reset()
                 player.seekToDefaultPosition()
                 player.prepare()
                 player.play()
@@ -715,8 +985,7 @@ class PlaybackService : MediaSessionService() {
     private fun cancelReconnect() {
         pendingReconnect?.let { mainHandler.removeCallbacks(it) }
         pendingReconnect = null
-        isReconnecting = false
-        reconnectAttempts = 0
+        endReconnect()
     }
 
     private fun saveQueue() {
