@@ -3,6 +3,10 @@ package com.kolir.player
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -280,6 +284,7 @@ class ProEqPanel(
             setTextColor(Color.parseColor("#8A94B0"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
+        presetHeader.addView(smallButton("КОД ЗВУКА") { shareSoundCode() })
         presetHeader.addView(smallButton("+ СОХРАНИТЬ") { promptSavePreset() })
         card.addView(presetHeader)
         val presetScroll = HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false }
@@ -453,6 +458,24 @@ class ProEqPanel(
             }
             .setNegativeButton("Отмена", null)
             .show()
+    }
+
+    /** Копирует код звука и открывает «Поделиться»: в студии KOLAB его вставляют в «Звук плеера KOLIR». */
+    private fun shareSoundCode() {
+        val code = engine()?.soundCode() ?: return
+        val text = "KOLIR PRO EQ: код звука для студии KOLAB\n$code"
+        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("KOLIR sound code", code))
+        Toast.makeText(activity, "Код звука скопирован", Toast.LENGTH_SHORT).show()
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        try {
+            activity.startActivity(Intent.createChooser(send, "Код звука KOLIR"))
+        } catch (_: Throwable) {
+            // Нет приложений для отправки: код уже в буфере обмена
+        }
     }
 
     // ==================== ШКАЛЫ ====================

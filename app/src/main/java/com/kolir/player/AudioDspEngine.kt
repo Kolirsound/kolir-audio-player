@@ -135,6 +135,12 @@ class AudioDspEngine(context: Context) {
 
     fun aiCorrections(): FloatArray = aiBandsDb.copyOf()
 
+    /** Код текущего звука (полосы, предусиление, лимитер, AI-поправки) для студии KOLAB. */
+    fun soundCode(): String = settings.soundCode(
+        activePresetName,
+        if (aiEqEnabled && !settings.bypass) aiBandsDb.toList() else zeroLayer()
+    )
+
     // ==================== СПЕКТР ====================
 
     fun attachToSession(sessionId: Int) {
