@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.kolir.player"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.kolir.player"
@@ -13,7 +13,7 @@ android {
         targetSdk = 34
         // В CI номер версии растёт с каждой сборкой, поэтому новый APK всегда ставится поверх старого
         versionCode = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0) + 100
-        versionName = "1.4"
+        versionName = "1.5"
     }
 
     signingConfigs {
@@ -46,16 +46,19 @@ android {
     testOptions {
         // android.util.Log в юнит-тестах возвращает значения по умолчанию вместо исключения
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
 }
 
 dependencies {
-    val media3 = "1.4.1"
+    val media3 = "1.8.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-session:$media3")
 
     testImplementation("junit:junit:4.13.2")
+    // Проверка PlaybackService целиком: обрыв потока, блокировка сна, пауза во время переподключения
+    testImplementation("org.robolectric:robolectric:4.14.1")
     // Настоящий org.json для тестов: в android.jar только заглушки
     testImplementation("org.json:json:20240303")
 }
