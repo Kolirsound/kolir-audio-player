@@ -50,6 +50,25 @@ android {
     }
 }
 
+// Образы Android для Robolectric. Сам Robolectric качает его во время тестов без повторов и без кэша,
+// и один отказ Maven Central ронял сборку APK. Через Gradle файлы попадают в кэш CI.
+// Android 14 нужен тестам (sdk = 34), Android 15 — самому Robolectric. Версии заданы в Robolectric 4.14.1,
+// менять вместе с ним. Отдельный набор на каждый образ, иначе Gradle оставит только новую версию.
+val robolectricAndroid = listOf("14-robolectric-10818077-i7", "15-robolectric-12650502-i7").map {
+    configurations.detachedConfiguration(dependencies.create("org.robolectric:android-all-instrumented:$it"))
+        .apply { isTransitive = false }
+}
+val robolectricJars = layout.buildDirectory.dir("robolectric")
+val copyRobolectricAndroid by tasks.registering(Copy::class) {
+    from(robolectricAndroid)
+    into(robolectricJars)
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(copyRobolectricAndroid)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricJars.get().asFile.path)
+}
+
 dependencies {
     val media3 = "1.8.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
