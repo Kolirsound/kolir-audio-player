@@ -99,6 +99,16 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private lateinit var timeTotalView: TextView
     private lateinit var progressBar: SeekBar
     private lateinit var playPauseBtn: Button
+
+    // Мини-бар внизу и выдвижная шторка «Сейчас играет»
+    private lateinit var rootFrame: FrameLayout
+    private lateinit var miniTitleView: TextView
+    private lateinit var miniPlayBtn: Button
+    private lateinit var sheetPanel: LinearLayout
+    private lateinit var sheetTitleView: TextView
+    private lateinit var sheetArtistView: TextView
+    private lateinit var sheetPlayBtn: Button
+    private var sheetOpen = false
     private lateinit var eqPanel: ProEqPanel
 
     // UI: Библиотека и Радио
@@ -301,6 +311,12 @@ class MainActivity : Activity(), PlaybackService.Listener {
             }
         }
 
+        miniTitleView.text = trackTitleView.text
+        miniPlayBtn.text = playPauseBtn.text
+        sheetTitleView.text = trackTitleView.text
+        sheetArtistView.text = trackArtistView.text
+        sheetPlayBtn.text = playPauseBtn.text
+
         trackAdapter.setPlayingUri(item?.uri)
         streamAdapter.setPlayingUri(item?.uri)
         catalogAdapter.setPlayingUri(item?.uri)
@@ -429,8 +445,136 @@ class MainActivity : Activity(), PlaybackService.Listener {
         contentHost.addView(radioTabContainer)
         contentHost.addView(playlistsTabContainer)
         mainRoot.addView(contentHost)
+        mainRoot.addView(buildMiniBar())
 
-        return mainRoot
+        rootFrame = FrameLayout(this).apply {
+            addView(
+                mainRoot,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        sheetPanel = buildNowPlayingSheet()
+        rootFrame.addView(sheetPanel)
+        return rootFrame
+    }
+
+    private fun buildMiniBar(): View {
+        miniTitleView = TextView(this).apply {
+            text = "Выберите трек или радиопоток"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        miniPlayBtn = Button(this).apply {
+            text = "PLAY"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = pillDrawable("#FF2A85", "#FF2A85", 12)
+            layoutParams = LinearLayout.LayoutParams(dp(84), dp(40))
+            setOnClickListener { handlePlayPauseClick() }
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(8), dp(10), dp(8))
+            setBackgroundColor(Color.parseColor("#141826"))
+            setOnClickListener { showNowPlayingSheet(true) }
+            addView(miniTitleView)
+            addView(miniPlayBtn)
+        }
+    }
+
+    private fun buildNowPlayingSheet(): LinearLayout {
+        sheetTitleView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        sheetArtistView = TextView(this).apply {
+            setTextColor(Color.parseColor("#9AA3BD"))
+            textSize = 14f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        sheetPlayBtn = transportButton("PLAY", 2f) { handlePlayPauseClick() }
+        val transportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(transportButton("⏮", 1f) { playbackService?.playPrevious() })
+            addView(sheetPlayBtn)
+            addView(transportButton("⏭", 1f) { playbackService?.playNext() })
+        }
+        val closeBtn = Button(this).apply {
+            text = "Свернуть"
+            textSize = 13f
+            setTextColor(Color.parseColor("#9AA3BD"))
+            background = null
+            setOnClickListener { showNowPlayingSheet(false) }
+        }
+        val handle = View(this).apply {
+            background = pillDrawable("#344166", "#344166", 2)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(20))
+            setBackgroundColor(Color.parseColor("#141826"))
+            elevation = dp(16).toFloat()
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+            addView(handle)
+            addView(sheetTitleView)
+            addView(sheetArtistView)
+            addView(transportRow)
+            addView(closeBtn)
+        }
+    }
+
+    private fun transportButton(label: String, weight: Float, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            background = pillDrawable("#1D2338", "#344166", 12)
+            layoutParams = LinearLayout.LayoutParams(0, dp(52), weight).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun showNowPlayingSheet(open: Boolean) {
+        if (open == sheetOpen) return
+        sheetOpen = open
+        val panel = sheetPanel
+        val hidden = panel.height.coerceAtLeast(dp(320)).toFloat()
+        if (open) {
+            panel.visibility = View.VISIBLE
+            panel.translationY = hidden
+            panel.animate().translationY(0f).setDuration(220).start()
+        } else {
+            panel.animate().translationY(hidden).setDuration(200)
+                .withEndAction { panel.visibility = View.GONE }
+                .start()
+        }
+    }
+
+    override fun onBackPressed() {
+        if (sheetOpen) showNowPlayingSheet(false) else super.onBackPressed()
     }
 
     private fun buildPlayerTab(): ScrollView {
