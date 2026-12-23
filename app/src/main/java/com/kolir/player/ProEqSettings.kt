@@ -6,6 +6,7 @@ import org.json.JSONObject
 import kotlin.math.ln
 import kotlin.math.exp
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Одна полоса параметрического эквалайзера. */
 data class EqBand(
@@ -212,6 +213,16 @@ data class ProEqSettings(
             .put("ceiling", ceilingDb.toDouble())
             .put("release", releaseMs.toDouble())
             .toString()
+    }
+
+    /**
+     * «Код звука» для студии KOLAB: настройки в формате toJson плюс поправки AI Smart EQ и имя пресета.
+     * Студия читает его и записывает трек ровно с таким звуком, как в плеере.
+     */
+    fun soundCode(presetName: String, aiDb: List<Float>): String {
+        val ai = JSONArray()
+        for (i in AUTO_LAYER_FREQS.indices) ai.put((aiDb.getOrElse(i) { 0f }.coerceIn(-6f, 6f) * 100f).roundToInt() / 100.0)
+        return JSONObject(toJson()).put("ai", ai).put("preset", presetName).toString()
     }
 
     /** Совпадают ли пользовательские полосы с пресетом (слой AI и bypass не учитываются). */
