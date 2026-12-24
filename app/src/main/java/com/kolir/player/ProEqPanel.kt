@@ -300,6 +300,23 @@ class ProEqPanel(
         profileRow.addView(resetProfileBtn)
         card.addView(profileRow)
 
+        // Эксперимент захвата (Фаза 2): только Android 10+, запуск только по согласию пользователя
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val captureRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            captureRow.addView(smallButton("ЭКСПЕРИМЕНТ: ЗАХВАТ") {
+                activity.startActivity(Intent(activity, CaptureEqActivity::class.java))
+            })
+            captureRow.addView(smallButton("СТОП ЗАХВАТА") {
+                activity.startService(
+                    Intent(activity, CaptureEqService::class.java).setAction(CaptureEqService.ACTION_STOP)
+                )
+            })
+            card.addView(captureRow)
+        }
+
         // Пресеты
         val presetHeader = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
