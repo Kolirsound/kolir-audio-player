@@ -69,7 +69,8 @@ class EqProfilesTest {
     fun codecRoundTripKeepsProfiles() {
         val profiles = linkedMapOf("bt:AAA" to club, "wired:BBB" to bass)
         val decoded = EqProfileCodec.decode(EqProfileCodec.encode(profiles))
-        assertEquals(profiles.keys.toList(), decoded.keys.toList())
+        // JSON не гарантирует порядок ключей, поэтому сравниваем без порядка
+        assertEquals(profiles.keys, decoded.keys)
         assertEquals(club.sanitized(), decoded["bt:AAA"])
         assertEquals(bass.sanitized(), decoded["wired:BBB"])
     }
