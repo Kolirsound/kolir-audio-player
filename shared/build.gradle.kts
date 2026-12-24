@@ -22,3 +22,8 @@ android {
         jvmTarget = "17"
     }
 }
+
+dependencies {
+    // Процессор эквалайзера встраивается в ExoPlayer: нужны только общие классы Media3, не плеер целиком
+    api("androidx.media3:media3-common:1.8.1")
+}
