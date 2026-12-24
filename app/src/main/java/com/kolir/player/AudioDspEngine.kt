@@ -105,8 +105,10 @@ class AudioDspEngine(context: Context) {
      * При null ничего не меняется: текущие настройки остаются как есть.
      */
     fun setActiveDevice(deviceKey: String?) {
+        if (deviceKey == null || deviceKey == activeDeviceKey) return
         activeDeviceKey = deviceKey
-        if (deviceKey != null) applyResolution()
+        applyResolution()
+        notifyStateChanged()
     }
 
     /** Сбрасывает ручной выбор: снова действует профиль текущего устройства. */
@@ -348,7 +350,9 @@ class AudioDspEngine(context: Context) {
             ?: ProEqSettings.PRESETS.first { it.first == "CLUB 128" }.second
         activePresetName = prefs.getString(KEY_PRESET, null) ?: "CLUB 128"
         aiEqEnabled = prefs.getBoolean(KEY_AI, false)
-        manualOverride = prefs.getBoolean(KEY_MANUAL, false)
+        // Старые версии не знали про ручной выбор: если настройки уже сохранены, считаем их ручными,
+        // чтобы профиль устройства не перезаписал их при запуске
+        manualOverride = prefs.getBoolean(KEY_MANUAL, prefs.contains(KEY_SETTINGS))
         deviceProfiles = EqProfileCodec.decode(prefs.getString(KEY_DEVICE_PROFILES, null))
         resolver = EqProfileResolver(deviceProfiles, defaultEq)
         try {
