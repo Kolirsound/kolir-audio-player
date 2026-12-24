@@ -85,6 +85,7 @@ class PlaybackService : MediaSessionService() {
 
     lateinit var dspEngine: AudioDspEngine
         private set
+    private var eqDeviceWatcher: EqDeviceWatcher? = null
 
     private lateinit var player: ExoPlayer
     private var mediaSession: MediaSession? = null
@@ -651,6 +652,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         dspEngine = AudioDspEngine(this)
+        eqDeviceWatcher = EqDeviceWatcher(this) { dspEngine.setActiveDevice(it) }.also { it.start() }
         playbackLog = PlaybackLog.fromJson(getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LOG, null))
 
         loadControl.mode = BufferMode.fromSeconds(prefs().getInt(KEY_BUFFER, 0))
@@ -752,6 +754,8 @@ class PlaybackService : MediaSessionService() {
                 .unregisterNetworkCallback(networkCallback)
         }
         releaseTail()
+        eqDeviceWatcher?.stop()
+        eqDeviceWatcher = null
         dspEngine.releaseEffects()
         mediaSession?.run {
             player.removeListener(playerListener)

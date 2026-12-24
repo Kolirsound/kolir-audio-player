@@ -10,6 +10,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -69,6 +70,9 @@ class ProEqPanel(
     private lateinit var aiInfo: TextView
     private lateinit var presetRow: LinearLayout
     private var presetSignature = ""
+    private lateinit var profileInfo: TextView
+    private lateinit var saveProfileBtn: Button
+    private lateinit var resetProfileBtn: Button
 
     private val meterTick = object : Runnable {
         override fun run() {
@@ -271,6 +275,48 @@ class ProEqPanel(
         }
         card.addView(aiInfo)
 
+        // Профиль и диагностика
+        profileInfo = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#8A94B0"))
+            setPadding(dp(2), dp(8), 0, dp(4))
+        }
+        card.addView(profileInfo)
+        val profileRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        saveProfileBtn = smallButton("В ПРОФИЛЬ УСТРОЙСТВА") {
+            if (engine()?.saveAsDeviceProfile() == false) {
+                Toast.makeText(activity, "Устройство не определено: профиль не сохранён", Toast.LENGTH_SHORT).show()
+            }
+            sync()
+        }
+        resetProfileBtn = smallButton("СБРОСИТЬ К ПРОФИЛЮ") {
+            engine()?.resetManualOverride()
+            sync()
+        }
+        profileRow.addView(saveProfileBtn)
+        profileRow.addView(resetProfileBtn)
+        card.addView(profileRow)
+
+        // Эксперимент захвата (Фаза 2): только Android 10+, запуск только по согласию пользователя
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val captureRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            captureRow.addView(smallButton("ЭКСПЕРИМЕНТ: ЗАХВАТ") {
+                activity.startActivity(Intent(activity, CaptureEqActivity::class.java))
+            })
+            captureRow.addView(smallButton("СТОП ЗАХВАТА") {
+                activity.startService(
+                    Intent(activity, CaptureEqService::class.java).setAction(CaptureEqService.ACTION_STOP)
+                )
+            })
+            card.addView(captureRow)
+        }
+
         // Пресеты
         val presetHeader = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -355,10 +401,27 @@ class ProEqPanel(
                 ""
             }
 
+            profileInfo.text = diagnosticsText(e)
+            saveProfileBtn.isEnabled = e.activeDeviceKey != null
+            resetProfileBtn.isEnabled = e.manualOverride
+
             rebuildPresets(e)
         } finally {
             updating = false
         }
+    }
+
+    /** Диагностика: что сейчас применено и почему. Без системного захвата чужого звука. */
+    private fun diagnosticsText(e: AudioDspEngine): String {
+        val source = when (e.eqSource) {
+            EqSource.MANUAL -> "ручной выбор"
+            EqSource.DEVICE_PROFILE -> "профиль устройства"
+            EqSource.DEFAULT -> "настройки по умолчанию"
+        }
+        val device = e.activeDeviceKey ?: "не определено (автоматического переключения пока нет)"
+        return "Источник: $source\n" +
+            "Устройство: $device\n" +
+            "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · обработка: KOLIR PRO EQ внутри плеера"
     }
 
     private fun rebuildPresets(e: AudioDspEngine) {

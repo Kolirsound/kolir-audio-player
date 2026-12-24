@@ -22,6 +22,8 @@ class AudioDspEngine(context: Context) {
         private const val TAG = "KolirDsp"
         private const val PREFS_NAME = "kolir_pro_eq_prefs"
         private const val KEY_SETTINGS = "settings"
+        private const val KEY_DEVICE_PROFILES = "device_profiles"
+        private const val KEY_MANUAL = "manual_override"
         private const val KEY_PRESET = "preset"
         private const val KEY_AI = "ai_eq"
         private const val KEY_USER_PRESETS = "user_presets"
@@ -44,6 +46,21 @@ class AudioDspEngine(context: Context) {
         private set
 
     private var userPresets: MutableMap<String, ProEqSettings> = linkedMapOf()
+
+    /** Профили по устройствам и откуда сейчас взяты настройки (для диагностики). */
+    private var deviceProfiles: Map<String, ProEqSettings> = linkedMapOf()
+    private val defaultEq: ProEqSettings = ProEqSettings.PRESETS.first { it.first == "CLUB 128" }.second
+    private var resolver = EqProfileResolver(deviceProfiles, defaultEq)
+
+    /** Ключ текущего устройства. Пока null: автоматического переключения нет (см. PR про наушники). */
+    var activeDeviceKey: String? = null
+        private set
+    var eqSource: EqSource = EqSource.DEFAULT
+        private set
+
+    /** true, если пользователь сам менял EQ: тогда профиль устройства не перезаписывает его выбор. */
+    var manualOverride: Boolean = false
+        private set
 
     private var visualizer: Visualizer? = null
     private var currentSessionId: Int = 0
@@ -70,11 +87,67 @@ class AudioDspEngine(context: Context) {
      * откладывается, чтобы перетаскивание полосы не писало настройки 60 раз в секунду.
      */
     fun updateSettings(next: ProEqSettings, presetName: String = CUSTOM) {
+        manualOverride = true
+        applySettings(next, presetName)
+        scheduleSave()
+    }
+
+    private fun applySettings(next: ProEqSettings, presetName: String) {
         settings = next.sanitized().copy(autoLayerDb = if (aiEqEnabled) aiBandsDb.toList() else zeroLayer())
         activePresetName = presetName
         dsp.setSettings(settings)
-        scheduleSave()
         notifyStateChanged()
+    }
+
+    /**
+     * Сообщает движку, какое устройство сейчас выводит звук. Если пользователь вручную не менял EQ,
+     * применяется профиль этого устройства (или настройки по умолчанию, если профиля нет).
+     * При null ничего не меняется: текущие настройки остаются как есть.
+     */
+    fun setActiveDevice(deviceKey: String?) {
+        if (deviceKey == null || deviceKey == activeDeviceKey) return
+        activeDeviceKey = deviceKey
+        applyResolution()
+        notifyStateChanged()
+    }
+
+    /** Сбрасывает ручной выбор: снова действует профиль текущего устройства. */
+    fun resetManualOverride() {
+        manualOverride = false
+        applyResolution()
+        scheduleSave()
+    }
+
+    /** Сохраняет текущие настройки как профиль активного устройства. Возвращает false, если устройство не задано. */
+    fun saveAsDeviceProfile(): Boolean {
+        val key = activeDeviceKey ?: return false
+        deviceProfiles = deviceProfiles + (key to settings.copy(bypass = false, autoLayerDb = zeroLayer()))
+        resolver = EqProfileResolver(deviceProfiles, defaultEq)
+        manualOverride = false
+        applyResolution()
+        scheduleSave()
+        return true
+    }
+
+    /** Удаляет профиль активного устройства. */
+    fun removeDeviceProfile(): Boolean {
+        val key = activeDeviceKey ?: return false
+        if (!deviceProfiles.containsKey(key)) return false
+        deviceProfiles = deviceProfiles - key
+        resolver = EqProfileResolver(deviceProfiles, defaultEq)
+        applyResolution()
+        scheduleSave()
+        return true
+    }
+
+    private fun applyResolution() {
+        // Без устройства профили не применяются: текущие настройки пользователя не трогаем
+        val key = activeDeviceKey ?: return
+        val res = resolver.resolve(key, if (manualOverride) settings else null)
+        eqSource = res.source
+        if (res.source != EqSource.MANUAL) {
+            applySettings(res.settings.copy(bypass = settings.bypass), activePresetName)
+        }
     }
 
     fun updateBand(index: Int, band: EqBand) = updateSettings(settings.withBand(index, band))
@@ -267,6 +340,8 @@ class AudioDspEngine(context: Context) {
             .putString(KEY_PRESET, activePresetName)
             .putBoolean(KEY_AI, aiEqEnabled)
             .putString(KEY_USER_PRESETS, presets.toString())
+            .putString(KEY_DEVICE_PROFILES, EqProfileCodec.encode(deviceProfiles))
+            .putBoolean(KEY_MANUAL, manualOverride)
             .apply()
     }
 
@@ -275,6 +350,11 @@ class AudioDspEngine(context: Context) {
             ?: ProEqSettings.PRESETS.first { it.first == "CLUB 128" }.second
         activePresetName = prefs.getString(KEY_PRESET, null) ?: "CLUB 128"
         aiEqEnabled = prefs.getBoolean(KEY_AI, false)
+        // Старые версии не знали про ручной выбор: если настройки уже сохранены, считаем их ручными,
+        // чтобы профиль устройства не перезаписал их при запуске
+        manualOverride = prefs.getBoolean(KEY_MANUAL, prefs.contains(KEY_SETTINGS))
+        deviceProfiles = EqProfileCodec.decode(prefs.getString(KEY_DEVICE_PROFILES, null))
+        resolver = EqProfileResolver(deviceProfiles, defaultEq)
         try {
             val o = JSONObject(prefs.getString(KEY_USER_PRESETS, null) ?: "{}")
             o.keys().forEach { name ->
