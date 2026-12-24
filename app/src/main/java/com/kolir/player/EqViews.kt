@@ -67,39 +67,39 @@ class EqCurveView(context: Context) : View(context) {
     private var dragging = -1
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#1C2338")
+        color = Color.parseColor("#1a1d24")
         strokeWidth = density
     }
     private val zeroPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#34405F")
+        color = Color.parseColor("#8b93a3")
         strokeWidth = density * 1.2f
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#5D6886")
+        color = Color.parseColor("#8b93a3")
         textSize = 9f * density
     }
     private val spectrumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#3324D6FF")
+        color = Color.parseColor("#1fd6dbe4")
         style = Paint.Style.FILL
     }
     private val curvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#00F0FF")
+        color = Color.parseColor("#c81e32")
         strokeWidth = 2.4f * density
         style = Paint.Style.STROKE
     }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2200F0FF")
+        color = Color.parseColor("#14c81e32")
         style = Paint.Style.FILL
     }
     private val nodePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val nodeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0A0B10")
+        color = Color.parseColor("#040406")
         textSize = 9f * density
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
     private val bypassPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FF2A85")
+        color = Color.parseColor("#d6dbe4")
         textSize = 12f * density
         isFakeBoldText = true
         textAlign = Paint.Align.RIGHT
@@ -180,9 +180,9 @@ class EqCurveView(context: Context) : View(context) {
             val x = EqAxis.freqToX(b.freqHz, left, w)
             val y = EqAxis.dbToY(if (b.type.hasGain) b.gainDb else 0f, top, h)
             nodePaint.color = when {
-                i == selectedBand -> Color.parseColor("#FF2A85")
-                !b.enabled -> Color.parseColor("#3A4462")
-                else -> Color.parseColor("#00F0FF")
+                i == selectedBand -> Color.parseColor("#e5484d")
+                !b.enabled -> Color.parseColor("#8b93a3")
+                else -> Color.parseColor("#c81e32")
             }
             nodePaint.alpha = alpha
             canvas.drawCircle(x, y, if (i == selectedBand) r * 1.2f else r, nodePaint)
@@ -253,10 +253,10 @@ class LevelMeterView(context: Context) : View(context) {
     private val green = Paint().apply { color = Color.parseColor("#22E39A") }
     private val yellow = Paint().apply { color = Color.parseColor("#FFC940") }
     private val red = Paint().apply { color = Color.parseColor("#FF2A55") }
-    private val grPaint = Paint().apply { color = Color.parseColor("#FF2A85") }
+    private val grPaint = Paint().apply { color = Color.parseColor("#e5484d") }
     private val holdPaint = Paint().apply { color = Color.WHITE }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8A94B0")
+        color = Color.parseColor("#8b93a3")
         textSize = 9f * density
     }
     private val rect = RectF()

@@ -18,8 +18,9 @@ import kotlin.math.sqrt
  */
 object SpectrumMath {
 
-    /** Номинальные центры 5 полос KOLIR (Гц): суб, бас, вокал, присутствие, верх. */
-    val NOMINAL_CENTERS_HZ = floatArrayOf(60f, 230f, 910f, 3600f, 14000f)
+    /** Номинальные центры полос AI-слоя (Гц). Единый источник: [ProEqSettings.AUTO_LAYER_FREQS]. */
+    val NOMINAL_CENTERS_HZ: FloatArray
+        get() = ProEqSettings.AUTO_LAYER_FREQS
 
     const val SPECTRUM_MIN_HZ = 30f
     const val SPECTRUM_MAX_HZ = 16000f
@@ -62,7 +63,7 @@ object SpectrumMath {
         }
     }
 
-    /** Энергия по полосам эквалайзера; [edgesHz] — BAND_COUNT + 1 границ. */
+    /** Энергия по полосам AI-слоя; [edgesHz] — число полос + 1 границ (сейчас 8 полос, 9 границ). */
     fun bandEnergies(fft: ByteArray, samplingRateMilliHz: Int, edgesHz: FloatArray): FloatArray {
         val bins = fft.size / 2
         val binHz = binWidthHz(samplingRateMilliHz, bins)
