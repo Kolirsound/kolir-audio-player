@@ -47,8 +47,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk kolir-player.apk
-          gh release create "build-${{ github.run_number }}" kolir-player.apk \
+          # KOLIR EQ: APK модуля :kolir-eq (имя файла берётся из сборки, поэтому ищем по папке)
+          find kolir-eq/build/outputs/apk/debug -name '*.apk' -exec cp {} kolir-eq.apk \;
+          gh release create "build-${{ github.run_number }}" kolir-player.apk kolir-eq.apk \
             --target "${{ github.sha }}" \
             --title "KOLIR Player — сборка ${{ github.run_number }}" \
-            --notes "Свежая сборка из main (${{ github.sha }}). Скачайте kolir-player.apk на телефоне и установите." \
+            --notes "Свежая сборка из main (${{ github.sha }}). kolir-player.apk — плеер KOLIR, kolir-eq.apk — KOLIR EQ. Скачайте нужный APK на телефоне и установите." \
             --latest
