@@ -11,7 +11,6 @@ import com.kolir.player.ProEqSettings
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -71,26 +70,33 @@ class EqPlaybackServiceTest {
         waitFor("уведомление") { shadowOf(service).lastForegroundNotification != null }
     }
 
+    /** Аудиофокус ExoPlayer запрашивает в своём потоке, поэтому запрос может прийти позже уведомления. */
+    private fun waitForFocusRequest() = shadowOf(app.getSystemService(Context.AUDIO_SERVICE) as AudioManager).let {
+        waitFor("аудиофокус") { it.lastAudioFocusRequest != null }
+        it.lastAudioFocusRequest
+    }
+
     @Test
     fun playsInForegroundAndTakesAudioFocus() {
         play()
         assertTrue(service.playRequested)
-        val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        assertNotNull(shadowOf(audio).lastAudioFocusRequest)
+        waitForFocusRequest()
     }
 
     @Test
     fun pausesWhenHeadphonesAreUnplugged() {
         play()
-        app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
-        waitFor("пауза") { !service.playRequested }
+        // Подписка на отключение наушников тоже появляется в другом потоке: повторяем событие, пока её нет
+        waitFor("пауза") {
+            app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+            !service.playRequested
+        }
     }
 
     @Test
     fun pausesWhenAnotherAppTakesTheSound() {
         play()
-        val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        shadowOf(audio).lastAudioFocusRequest.listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        waitForFocusRequest().listener.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS)
         waitFor("пауза") { !service.playRequested }
     }
 
