@@ -213,7 +213,7 @@ class ProEqTest {
         val o = org.json.JSONObject(code)
         assertEquals("CLUB 128", o.getString("preset"))
         val ai = o.getJSONArray("ai")
-        assertEquals(5, ai.length())
+        assertEquals(ProEqSettings.AUTO_LAYER_FREQS.size, ai.length())
         assertEquals(1.23, ai.getDouble(0), 1e-9)
         assertEquals(6.0, ai.getDouble(3), 1e-9)
         assertEquals("LOW_SHELF", o.getJSONArray("bands").getJSONObject(1).getString("type"))

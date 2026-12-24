@@ -25,13 +25,14 @@ class SpectrumMathTest {
     @Test
     fun bandEnergiesSeparateLowAndHigh() {
         val edges = SpectrumMath.edgesFromCenters(SpectrumMath.NOMINAL_CENTERS_HZ)
-        // Бин 2 ≈ 86 Гц — суб-полоса; бин 300 ≈ 12.9 кГц — верхняя полоса
-        val low = SpectrumMath.bandEnergies(fftWithPeakAt(2), rateMilliHz, edges)
+        val n = edges.size - 1
+        // Бин 1 ≈ 43 Гц — суб-полоса (граница с соседом ≈ 85 Гц); бин 300 ≈ 12.9 кГц — верхняя полоса
+        val low = SpectrumMath.bandEnergies(fftWithPeakAt(1), rateMilliHz, edges)
         val high = SpectrumMath.bandEnergies(fftWithPeakAt(300), rateMilliHz, edges)
         assertTrue(low[0] > 0f)
-        for (i in 1 until 5) assertEquals(0f, low[i], 0f)
-        assertTrue(high[4] > 0f)
-        for (i in 0 until 4) assertEquals(0f, high[i], 0f)
+        for (i in 1 until n) assertEquals(0f, low[i], 0f)
+        assertTrue(high[n - 1] > 0f)
+        for (i in 0 until n - 1) assertEquals(0f, high[i], 0f)
     }
 
     @Test
@@ -65,11 +66,12 @@ class SpectrumMathTest {
     @Test
     fun interpolateGainForTenBandDevice() {
         val centers = SpectrumMath.NOMINAL_CENTERS_HZ
-        val gains = floatArrayOf(6f, 0f, 0f, 0f, -6f)
+        // По одному значению на каждый центр: 60 Гц = +6, 10 кГц = −6, между ними ноль
+        val gains = FloatArray(centers.size) { 0f }.also { it[0] = 6f; it[centers.size - 1] = -6f }
         assertEquals(6f, SpectrumMath.interpolateGainDb(31f, centers, gains), 0f)
         assertEquals(-6f, SpectrumMath.interpolateGainDb(16000f, centers, gains), 0f)
         assertEquals(0f, SpectrumMath.interpolateGainDb(910f, centers, gains), 0.001f)
-        val mid = SpectrumMath.interpolateGainDb(117f, centers, gains)
+        val mid = SpectrumMath.interpolateGainDb(85f, centers, gains)
         assertTrue(mid in 0f..6f)
     }
 

@@ -36,7 +36,7 @@ data class ProEqSettings(
     val ceilingDb: Float = -1.0f,
     val releaseMs: Float = 80f,
     val bypass: Boolean = false,
-    /** Слой AI Smart EQ: поправки на 5 номинальных частотах поверх пользовательских полос. */
+    /** Слой AI Smart EQ: поправки на номинальных частотах [AUTO_LAYER_FREQS] поверх пользовательских полос. */
     val autoLayerDb: List<Float> = List(AUTO_LAYER_FREQS.size) { 0f }
 ) {
     companion object {
@@ -51,8 +51,23 @@ data class ProEqSettings(
         const val MAX_PREAMP_DB = 12f
         const val MIN_CEILING_DB = -6f
         const val MAX_CEILING_DB = 0f
-        const val AUTO_LAYER_Q = 0.9f
-        val AUTO_LAYER_FREQS = floatArrayOf(60f, 230f, 910f, 3600f, 14000f)
+        /**
+         * Центры слоя AI совпадают с ручной сеткой полос (120–10 кГц), а не выбраны произвольно:
+         * иначе поправки накладываются на соседние полосы и горбы складываются.
+         * Единый источник истины: им пользуются SpectrumMath, DSP, панель и студийный код.
+         */
+        val AUTO_LAYER_FREQS = floatArrayOf(60f, 120f, 250f, 500f, 1000f, 2500f, 5000f, 10000f)
+
+        /**
+         * Добротность слоя: соседние центры отстоят примерно на октаву. Для полосы шириной N октав
+         * Q = 2^(N/2) / (2^N − 1); при N = 1 это √2 ≈ 1.41. Так соседние колокола смыкаются на −3 дБ.
+         */
+        const val AUTO_LAYER_Q = 1.41f
+
+        /** Сколько дБ может добавить слой AI к итоговой кривой ни в одной точке частотной сетки. */
+        const val MAX_LAYER_BOOST_DB = 6f
+        private const val BUDGET_POINTS = 160
+        private const val BUDGET_ITERATIONS = 12
 
         /** Раскладка по умолчанию: срезы по краям, шельфы, 6 колоколов посередине. */
         fun defaultBands(): List<EqBand> = listOf(
@@ -188,6 +203,31 @@ data class ProEqSettings(
         val curve = responseCurve(logGrid(160, 25f, 18000f), sampleRate)
         val peak = curve.maxOrNull() ?: 0f
         return -max(0f, peak)
+    }
+
+    /**
+     * Бюджет слоя AI: вклад слоя (разница итоговой кривой и кривой без слоя) не выше [maxBoostDb]
+     * ни в одной точке сетки. Если превышает, все поправки слоя умножаются на один масштаб,
+     * который находится бисекцией, поэтому форма слоя сохраняется. Считается не в горячем пути сэмплов.
+     */
+    fun withLayerBudget(maxBoostDb: Float = MAX_LAYER_BOOST_DB, sampleRate: Double = 48000.0): ProEqSettings {
+        val grid = logGrid(BUDGET_POINTS, 20f, 20000f)
+        val base = copy(autoLayerDb = List(AUTO_LAYER_FREQS.size) { 0f }).responseCurve(grid, sampleRate)
+        fun scaled(k: Float): ProEqSettings = copy(autoLayerDb = autoLayerDb.map { it * k })
+        fun layerBoost(s: ProEqSettings): Float {
+            val withLayer = s.responseCurve(grid, sampleRate)
+            var m = 0f
+            for (i in grid.indices) m = max(m, withLayer[i] - base[i])
+            return m
+        }
+        if (layerBoost(this) <= maxBoostDb) return this
+        var lo = 0f
+        var hi = 1f
+        repeat(BUDGET_ITERATIONS) {
+            val mid = (lo + hi) / 2f
+            if (layerBoost(scaled(mid)) <= maxBoostDb) lo = mid else hi = mid
+        }
+        return scaled(lo)
     }
 
     /** Итоговое предусиление: ручное плюс авто-компенсация. */

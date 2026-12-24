@@ -98,7 +98,7 @@ class ProEqPanel(
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = card("#141724", "#222A42", 16)
+            background = card("#0b0c11", "#1a1d24", 16)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -113,7 +113,7 @@ class ProEqPanel(
             text = "KOLIR PRO EQ"
             textSize = 14f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#FF2A85"))
+            setTextColor(Color.parseColor("#c9a227"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         bypassBtn = smallButton("A/B") {
@@ -128,7 +128,7 @@ class ProEqPanel(
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(230)).apply {
                 topMargin = dp(8)
             }
-            background = card("#0B0D16", "#1E2740", 12)
+            background = card("#040406", "#1a1d24", 12)
             contentDescription = "Кривая эквалайзера. Тяните узлы полос пальцем"
             onBandSelected = { select(it) }
             onBandDragged = { i, f, g ->
@@ -181,7 +181,7 @@ class ProEqPanel(
         val editor = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(6))
-            background = card("#0E111C", "#273152", 12)
+            background = card("#12141b", "#1a1d24", 12)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -224,7 +224,7 @@ class ProEqPanel(
         val output = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(6))
-            background = card("#0E111C", "#273152", 12)
+            background = card("#12141b", "#1a1d24", 12)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -266,7 +266,7 @@ class ProEqPanel(
         card.addView(aiSwitch)
         aiInfo = TextView(activity).apply {
             textSize = 11f
-            setTextColor(Color.parseColor("#7FE9FF"))
+            setTextColor(Color.parseColor("#9be15d"))
             setPadding(dp(2), 0, 0, dp(4))
         }
         card.addView(aiInfo)
@@ -281,7 +281,7 @@ class ProEqPanel(
             text = "ПРЕСЕТЫ"
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#8A94B0"))
+            setTextColor(Color.parseColor("#8b93a3"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
         presetHeader.addView(smallButton("КОД ЗВУКА") { shareSoundCode() })
@@ -306,21 +306,21 @@ class ProEqPanel(
             curveView.selectedBand = selected
 
             bypassBtn.text = if (s.bypass) "B: ИСХОДНИК" else "A: EQ"
-            styleToggle(bypassBtn, s.bypass, "#FF2A85")
+            styleToggle(bypassBtn, s.bypass, "#d6dbe4")
 
             s.bands.forEachIndexed { i, b ->
                 val chip = bandChips[i]
                 chip.text = "${i + 1}\n${formatFreq(b.freqHz)}"
                 val active = i == selected
-                chip.setTextColor(Color.parseColor(if (active) "#0A0B10" else if (b.enabled) "#C8D2EC" else "#5D6886"))
-                chip.background = if (active) pill("#00F0FF", "#00F0FF", 10) else pill("#1B2033", "#2D3654", 10)
+                chip.setTextColor(Color.parseColor(if (active) "#040406" else if (b.enabled) "#d6dbe4" else "#8b93a3"))
+                chip.background = if (active) pill("#2a1216", "#c81e32", 10) else pill("#12141b", "#1a1d24", 10)
             }
 
             val b = s.bands[selected]
             bandTitle.text = "Полоса ${selected + 1}"
             typeBtn.text = b.type.label
             onBtn.text = if (b.enabled) "ВКЛ" else "ВЫКЛ"
-            styleToggle(onBtn, b.enabled, "#22E39A")
+            styleToggle(onBtn, b.enabled, "#9be15d")
             freqBar.progress = freqToPos(b.freqHz)
             freqVal.text = formatFreq(b.freqHz) + "Гц"
             gainBar.progress = ((b.gainDb * 10).roundToInt() + 180).coerceIn(0, 360)
@@ -348,7 +348,8 @@ class ProEqPanel(
             aiSwitch.isChecked = e.aiEqEnabled
             aiInfo.text = if (e.aiEqEnabled) {
                 val c = e.aiCorrections()
-                val names = listOf("Суб", "Бас", "Сер", "Прс", "Верх")
+                // Подписи строятся по тем же центрам, что и слой: при смене числа полос список не отстаёт
+                val names = ProEqSettings.AUTO_LAYER_FREQS.map { formatFreq(it) }
                 if (!e.hasVisualizer) "Нужен доступ к анализу звука: долгое нажатие на кривую"
                 else names.indices.joinToString("  ") { "${names[it]} ${formatDb(c[it])}" }
             } else {
@@ -374,9 +375,9 @@ class ProEqPanel(
                 textSize = 11f
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(dp(12), 0, dp(12), 0)
-                setTextColor(Color.parseColor(if (active) "#0A0B10" else "#C8D2EC"))
-                background = if (active) pill("#00F0FF", "#00F0FF", 12)
-                else pill("#1B2033", if (e.isUserPreset(name)) "#FF2A85" else "#2D3654", 12)
+                setTextColor(Color.parseColor(if (active) "#040406" else "#d6dbe4"))
+                background = if (active) pill("#2a1216", "#c81e32", 12)
+                else pill("#12141b", if (e.isUserPreset(name)) "#e5484d" else "#1a1d24", 12)
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply {
                     rightMargin = dp(6)
                 }
@@ -509,16 +510,16 @@ class ProEqPanel(
     private fun pill(fill: String, stroke: String, r: Int) = card(fill, stroke, r)
 
     private fun styleToggle(btn: Button, on: Boolean, color: String) {
-        btn.setTextColor(Color.parseColor(if (on) "#0A0B10" else "#C8D2EC"))
-        btn.background = if (on) pill(color, color, 10) else pill("#1B2033", "#2D3654", 10)
+        btn.setTextColor(Color.parseColor(if (on) "#040406" else "#d6dbe4"))
+        btn.background = if (on) pill(color, color, 10) else pill("#12141b", "#1a1d24", 10)
     }
 
     private fun smallButton(label: String, onClick: () -> Unit) = Button(activity).apply {
         text = label
         textSize = 11f
         typeface = Typeface.DEFAULT_BOLD
-        setTextColor(Color.parseColor("#C8D2EC"))
-        background = pill("#1B2033", "#2D3654", 10)
+        setTextColor(Color.parseColor("#d6dbe4"))
+        background = pill("#12141b", "#1a1d24", 10)
         setPadding(dp(10), 0, dp(10), 0)
         layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply {
             leftMargin = dp(6)
@@ -529,7 +530,7 @@ class ProEqPanel(
     private fun valueLabel() = TextView(activity).apply {
         textSize = 12f
         typeface = Typeface.DEFAULT_BOLD
-        setTextColor(Color.parseColor("#00F0FF"))
+        setTextColor(Color.parseColor("#d6dbe4"))
     }
 
     private fun row(title: String, value: TextView): View = LinearLayout(activity).apply {

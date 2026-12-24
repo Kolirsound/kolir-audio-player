@@ -118,7 +118,8 @@ class ProEqDsp {
     companion object {
         private const val BLOCK = 32
         private const val SMOOTH_MS = 25.0
-        private const val SLOTS = ProEqSettings.BAND_COUNT + 5
+        /** Число слотов выводится из размеров массивов, а не литералом: иначе при смене полос это молча разойдётся. */
+        private val SLOTS = ProEqSettings.BAND_COUNT + ProEqSettings.AUTO_LAYER_FREQS.size
     }
 
     private class Slot {
@@ -136,10 +137,27 @@ class ProEqDsp {
         var idle = true
     }
 
+    /** Снимок для аудиопотока: настройки уже с бюджетом слоя и поправка предусиления. */
+    private class Pending(val settings: ProEqSettings, val autoDb: Float)
+
     @Volatile
-    private var pending: ProEqSettings? = ProEqSettings.flat()
+    private var pending: Pending? = Pending(ProEqSettings.flat(), 0f)
     private var applied: ProEqSettings = ProEqSettings.flat()
 
+    /** Авто-компенсация, которую уже применили. Меняется только в [setSettings]. */
+    @Volatile
+    private var committedAutoDb = 0f
+
+    /** Компенсация ещё не дошла до цели: вызывающему стоит повторить [setSettings]. */
+    @Volatile
+    var autoCompSettling = false
+        private set
+
+    /** Текущая авто-компенсация предусиления в дБ (для тестов и индикации). */
+    val autoCompDb: Float
+        get() = committedAutoDb
+
+    @Volatile
     private var sampleRate = 48000
     private var channels = 2
     private val slots = Array(SLOTS) { Slot() }
@@ -163,8 +181,21 @@ class ProEqDsp {
         configure(48000, 2)
     }
 
+    /**
+     * Новые настройки. Вызывается с UI и из AI-кадра, не из аудиопотока. Здесь же:
+     * бюджет слоя AI (вклад не выше порога по итоговой кривой) и ограничение компенсации
+     * предусиления: не больше 1 дБ за вызов, и не двигаем её при разнице меньше 0.2 дБ.
+     * Компенсация считается по цели (настройки), а не по мгновенному состоянию, поэтому не «дышит».
+     */
+    @Synchronized
     fun setSettings(settings: ProEqSettings) {
-        pending = settings
+        val rate = sampleRate.toDouble()
+        val budgeted = settings.sanitized().withLayerBudget(ProEqSettings.MAX_LAYER_BOOST_DB, rate)
+        val goal = budgeted.autoGainDb(rate)
+        val diff = goal - committedAutoDb
+        if (abs(diff) >= 0.2f) committedAutoDb += diff.coerceIn(-1f, 1f)
+        autoCompSettling = abs(goal - committedAutoDb) >= 0.2f
+        pending = Pending(budgeted, committedAutoDb)
     }
 
     fun configure(rate: Int, channelCount: Int) {
@@ -177,9 +208,9 @@ class ProEqDsp {
         }
         limiter = LookaheadLimiter(rate, channelCount)
         // Новый формат: сразу встаём в целевое положение без плавного перехода
-        val s = pending ?: applied
+        val p = pending
         pending = null
-        applyTargets(s, snap = true)
+        applyTargets(p?.settings ?: applied, p?.autoDb ?: committedAutoDb, snap = true)
     }
 
     fun reset() {
@@ -190,7 +221,8 @@ class ProEqDsp {
     val latencyFrames: Int
         get() = limiter.latencyFrames
 
-    private fun applyTargets(s: ProEqSettings, snap: Boolean) {
+    /** Выставляет цели слотов; вызывается из [setSettings]-снимка, без аллокаций. */
+    private fun applyTargets(s: ProEqSettings, autoDb: Float, snap: Boolean) {
         applied = s
         val nyquistSafe = sampleRate * 0.45
         for (i in 0 until SLOTS) {
@@ -238,7 +270,7 @@ class ProEqDsp {
             }
             slot.dirty = true
         }
-        targetPreampLin = 10.0.pow(s.effectivePreampDb(sampleRate.toDouble()) / 20.0)
+        targetPreampLin = 10.0.pow((s.preampDb + autoDb) / 20.0)
         targetWet = if (s.bypass) 0.0 else 1.0
         if (snap) {
             preampLin = targetPreampLin
@@ -278,7 +310,7 @@ class ProEqDsp {
     fun process(buf: FloatArray, frames: Int) {
         pending?.let {
             pending = null
-            applyTargets(it, snap = false)
+            applyTargets(it.settings, it.autoDb, snap = false)
         }
         val n = frames * channels
         if (dry.size < n) dry = FloatArray(n)

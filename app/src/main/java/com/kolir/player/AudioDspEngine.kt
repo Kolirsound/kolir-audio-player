@@ -55,6 +55,10 @@ class AudioDspEngine(context: Context) {
     private var lastSaveTime = 0L
     private val deferredSave = Runnable { savePreferences() }
 
+    /** Доля выученных поправок, уже введённых в слой после включения AI: 0 → 1 за несколько применений. */
+    private var aiFade = 1f
+    private val settleAgain = Runnable { pushSettings() }
+
     var onSpectrumUpdated: ((FloatArray) -> Unit)? = null
     var onStateChanged: (() -> Unit)? = null
 
@@ -70,9 +74,9 @@ class AudioDspEngine(context: Context) {
      * откладывается, чтобы перетаскивание полосы не писало настройки 60 раз в секунду.
      */
     fun updateSettings(next: ProEqSettings, presetName: String = CUSTOM) {
-        settings = next.sanitized().copy(autoLayerDb = if (aiEqEnabled) aiBandsDb.toList() else zeroLayer())
+        settings = next.sanitized().copy(autoLayerDb = currentLayer())
         activePresetName = presetName
-        dsp.setSettings(settings)
+        pushSettings()
         scheduleSave()
         notifyStateChanged()
     }
@@ -81,9 +85,23 @@ class AudioDspEngine(context: Context) {
 
     fun setBypass(bypass: Boolean) {
         settings = settings.copy(bypass = bypass)
-        dsp.setSettings(settings)
+        pushSettings()
         notifyStateChanged()
     }
+
+    /**
+     * Отправляет настройки в DSP. Если компенсация предусиления ещё не дошла до цели
+     * (по 1 дБ за вызов), повторяем через 50 мс, пока она не сойдётся.
+     */
+    private fun pushSettings() {
+        mainHandler.removeCallbacks(settleAgain)
+        dsp.setSettings(settings)
+        if (dsp.autoCompSettling) mainHandler.postDelayed(settleAgain, 50L)
+    }
+
+    /** Слой AI, который реально звучит: выученные поправки, умноженные на долю нарастания. */
+    private fun currentLayer(): List<Float> =
+        if (aiEqEnabled) aiBandsDb.map { it * aiFade } else zeroLayer()
 
     fun presetNames(): List<String> = ProEqSettings.PRESETS.map { it.first } + userPresets.keys
 
@@ -123,12 +141,19 @@ class AudioDspEngine(context: Context) {
 
     // ==================== AI SMART EQ ====================
 
+    /**
+     * Включение AI. Выученные поправки не обнуляются: слой начинается с нуля и нарастает
+     * до них за несколько применений, поэтому входа со скачком громкости нет.
+     * Анализ (EMA энергии) начинается заново, это состояние анализа, а не настройка.
+     */
     fun setAiEqEnabled(enabled: Boolean) {
         aiEqEnabled = enabled
-        aiBandsDb.fill(0f)
-        smoothEnergy.fill(0f)
-        settings = settings.copy(autoLayerDb = zeroLayer())
-        dsp.setSettings(settings)
+        if (enabled) {
+            smoothEnergy.fill(0f)
+            aiFade = 0f
+        }
+        settings = settings.copy(autoLayerDb = currentLayer())
+        pushSettings()
         savePreferences()
         notifyStateChanged()
     }
@@ -138,7 +163,7 @@ class AudioDspEngine(context: Context) {
     /** Код текущего звука (полосы, предусиление, лимитер, AI-поправки) для студии KOLAB. */
     fun soundCode(): String = settings.soundCode(
         activePresetName,
-        if (aiEqEnabled && !settings.bypass) aiBandsDb.toList() else zeroLayer()
+        if (aiEqEnabled && !settings.bypass) currentLayer() else zeroLayer()
     )
 
     // ==================== СПЕКТР ====================
@@ -225,10 +250,20 @@ class AudioDspEngine(context: Context) {
         if (now - lastAiApplyTime < 350L) return
         lastAiApplyTime = now
 
+        // Нарастание после включения: каждое применение вводит ещё пятую часть выученных поправок
+        if (aiFade < 1f) {
+            aiFade = min(1f, aiFade + 0.2f)
+            settings = settings.copy(autoLayerDb = currentLayer())
+            pushSettings()
+            notifyStateChanged()
+        }
+
         val avg = smoothEnergy.sum() / smoothEnergy.size
         if (avg < 0.05f) return
-        // Целевой тональный баланс клубного звука: немного больше низа и верха, ровная середина
-        val targetProfile = floatArrayOf(0.62f, 0.56f, 0.5f, 0.53f, 0.58f)
+        // Целевой тональный баланс клубного звука: немного больше низа и верха, ровная середина.
+        // Восемь значений на центрах AUTO_LAYER_FREQS: 60, 120, 250, 500, 1k, 2.5k, 5k, 10k Гц.
+        // Получены из прежних пяти (0.62, 0.56, 0.5, 0.53, 0.58) интерполяцией по логарифму частоты.
+        val targetProfile = floatArrayOf(0.62f, 0.59f, 0.56f, 0.53f, 0.50f, 0.52f, 0.54f, 0.57f)
         var changed = false
         for (i in aiBandsDb.indices) {
             val relative = (smoothEnergy[i] / avg) * 0.55f
@@ -238,8 +273,8 @@ class AudioDspEngine(context: Context) {
             aiBandsDb[i] = (aiBandsDb[i] + delta).coerceIn(-6f, 6f)
         }
         if (changed) {
-            settings = settings.copy(autoLayerDb = aiBandsDb.toList())
-            dsp.setSettings(settings)
+            settings = settings.copy(autoLayerDb = currentLayer())
+            pushSettings()
             notifyStateChanged()
         }
     }
