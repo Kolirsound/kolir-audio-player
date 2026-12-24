@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 rootProject.name = "KolirAudioPlayer"
 include(":app")
 include(":shared")
+include(":kolir-eq")
