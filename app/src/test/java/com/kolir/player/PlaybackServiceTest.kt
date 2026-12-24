@@ -154,4 +154,15 @@ class PlaybackServiceTest {
         service.setReportsEnabled(false)
         assertEquals(0, service.pendingReports)
     }
+
+    /**
+     * Activity подключается к сервису напрямую, без контроллера Media3. Уведомление и foreground должны
+     * появляться и так, иначе Android усыпляет приложение с погашенным экраном.
+     */
+    @Test
+    fun playbackRunsInForegroundWithoutExternalController() {
+        service.onBind(Intent())
+        service.playSingle(station(silentPort()))
+        waitFor("уведомление", stepMs = 100) { shadowOf(service).lastForegroundNotification != null }
+    }
 }

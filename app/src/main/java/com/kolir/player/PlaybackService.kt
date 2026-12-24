@@ -709,7 +709,9 @@ class PlaybackService : MediaSessionService() {
         )
         player.addListener(playerListener)
 
-        mediaSession = MediaSession.Builder(this, player).build()
+        // Media3 добавляет сессию сам, только когда подключается внешний контроллер (гарнитура, Auto).
+        // Наш Activity подключается напрямую, поэтому без addSession не было бы ни шторки, ни foreground.
+        mediaSession = MediaSession.Builder(this, player).build().also { addSession(it) }
         runCatching {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
                 .registerDefaultNetworkCallback(networkCallback)
