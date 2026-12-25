@@ -45,6 +45,10 @@ class EqProfileResolver(
         EqProfileResolver(deviceProfiles - deviceKey, defaultSettings)
 }
 
+/** Имя первого пресета с такой же кривой или [fallback], если настройки ни с чем не совпадают. */
+fun presetNameFor(settings: ProEqSettings, presets: List<Pair<String, ProEqSettings>>, fallback: String): String =
+    presets.firstOrNull { settings.sameCurveAs(it.second) }?.first ?: fallback
+
 /** Хранение профилей устройств в виде одной JSON-строки. Повреждённые записи пропускаются. */
 object EqProfileCodec {
 

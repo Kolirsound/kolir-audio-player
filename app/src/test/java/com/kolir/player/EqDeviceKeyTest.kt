@@ -59,4 +59,11 @@ class EqDeviceKeyTest {
         )
         assertEquals("wired:Wired", EqDeviceKey.chooseActive(outputs))
     }
+
+    @Test
+    fun externalDacHdmiAndBleSpeakerGetTheirOwnProfile() {
+        assertEquals("usb:FiiO K3", EqDeviceKey.chooseActive(listOf(2 to "Phone", 11 to "FiiO K3")))
+        assertEquals("hdmi:TV", EqDeviceKey.chooseActive(listOf(2 to "Phone", 9 to "TV")))
+        assertEquals("bt:JBL", EqDeviceKey.chooseActive(listOf(2 to "Phone", 27 to "JBL")))
+    }
 }

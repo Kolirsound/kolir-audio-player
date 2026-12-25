@@ -1,6 +1,8 @@
 // Copyright (c) 2026 KOLAB. All rights reserved.
 package com.kolir.player
 
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Intent
 import android.os.Looper
 import android.os.PowerManager
@@ -153,5 +155,44 @@ class PlaybackServiceTest {
         waitFor("отчёт", stepMs = 200) { service.pendingReports > 0 }
         service.setReportsEnabled(false)
         assertEquals(0, service.pendingReports)
+    }
+
+    /**
+     * Activity подключается к сервису напрямую, без контроллера Media3. Уведомление и foreground должны
+     * появляться и так, иначе Android усыпляет приложение с погашенным экраном.
+     */
+    @Test
+    fun playbackRunsInForegroundWithoutExternalController() {
+        service.onBind(Intent())
+        service.playSingle(station(silentPort()))
+        waitFor("уведомление", stepMs = 100) { shadowOf(service).lastForegroundNotification != null }
+    }
+
+    /** То, что видно в верхней шторке телефона: название, кнопки и переход в плеер по нажатию. */
+    @Test
+    fun notificationShowsTrackAndControls() {
+        val stations = listOf("Первая", "Вторая").mapIndexed { i, title ->
+            MediaItem(i.toLong(), title, "Радио", "http://127.0.0.1:${silentPort()}/live", 0, isStream = true)
+        }
+        service.playQueue(stations, 0)
+        fun shade() = shadowOf(service).lastForegroundNotification
+        fun title() = shade()?.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        waitFor("шторка", stepMs = 50) { title() == "Первая" }
+        assertEquals("назад, пауза, вперёд", 3, shade().actions.size)
+        assertEquals(
+            MainActivity::class.java.name,
+            shadowOf(shade().contentIntent).savedIntent.component?.className
+        )
+
+        // Кнопка «вперёд» из шторки, как её нажимает система
+        val next = shadowOf(shade().actions.last().actionIntent).savedIntent
+        service.onStartCommand(next, 0, 1)
+        waitFor("следующая станция", stepMs = 50) { service.currentItem?.title == "Вторая" }
+        val manager = service.getSystemService(NotificationManager::class.java)
+        waitFor("новое название в шторке", stepMs = 50) {
+            title() == "Вторая" || shadowOf(manager).allNotifications.any {
+                it.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == "Вторая"
+            }
+        }
     }
 }
