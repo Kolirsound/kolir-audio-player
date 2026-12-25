@@ -1,5 +1,6 @@
 package com.kolir.player
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.wifi.WifiManager
@@ -711,7 +712,11 @@ class PlaybackService : MediaSessionService() {
 
         // Media3 добавляет сессию сам, только когда подключается внешний контроллер (гарнитура, Auto).
         // Наш Activity подключается напрямую, поэтому без addSession не было бы ни шторки, ни foreground.
-        mediaSession = MediaSession.Builder(this, player).build().also { addSession(it) }
+        // Нажатие на шторку возвращает в плеер.
+        val openApp = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+        )
+        mediaSession = MediaSession.Builder(this, player).setSessionActivity(openApp).build().also { addSession(it) }
         runCatching {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
                 .registerDefaultNetworkCallback(networkCallback)
