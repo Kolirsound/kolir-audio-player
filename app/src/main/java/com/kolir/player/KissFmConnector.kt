@@ -28,9 +28,9 @@ object KissFmConnector {
      */
     val liveChannels = listOf(
         KissFmLiveChannel("kissfm", "KISS FM", LIVE_PLAYER_URL),
-        KissFmLiveChannel("ukrainian", "KISS FM Ukrainian", "https://play.tavr.media/kissfm/"),
-        KissFmLiveChannel("deep", "KISS FM Deep", "https://play.tavr.media/kissfm/"),
-        KissFmLiveChannel("digital", "KISS FM Digital", "https://play.tavr.media/kissfm/")
+        KissFmLiveChannel("ukrainian", "KISS FM Ukrainian", "https://play.tavr.media/kissfm/ukr/"),
+        KissFmLiveChannel("deep", "KISS FM Deep", "https://play.tavr.media/kissfm/deep/"),
+        KissFmLiveChannel("digital", "KISS FM Digital", "https://play.tavr.media/kissfm/digital/")
     )
 
     /**
