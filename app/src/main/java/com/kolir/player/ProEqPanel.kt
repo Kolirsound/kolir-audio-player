@@ -73,10 +73,14 @@ class ProEqPanel(
     private lateinit var profileInfo: TextView
     private lateinit var saveProfileBtn: Button
     private lateinit var resetProfileBtn: Button
+    private lateinit var autoProfileHint: TextView
+    private lateinit var autoProfileBtn: Button
+    private var captureStatus: TextView? = null
 
     private val meterTick = object : Runnable {
         override fun run() {
             engine()?.dsp?.let { meterView.update(it.inputPeakDb, it.outputPeakDb, it.gainReductionDb) }
+            updateCaptureStatus()
             handler.postDelayed(this, 33L)
         }
     }
@@ -300,22 +304,19 @@ class ProEqPanel(
         profileRow.addView(resetProfileBtn)
         card.addView(profileRow)
 
-        // Эксперимент захвата (Фаза 2): только Android 10+, запуск только по согласию пользователя
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val captureRow = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            captureRow.addView(smallButton("ЭКСПЕРИМЕНТ: ЗАХВАТ") {
-                activity.startActivity(Intent(activity, CaptureEqActivity::class.java))
-            })
-            captureRow.addView(smallButton("СТОП ЗАХВАТА") {
-                activity.startService(
-                    Intent(activity, CaptureEqService::class.java).setAction(CaptureEqService.ACTION_STOP)
-                )
-            })
-            card.addView(captureRow)
+        autoProfileHint = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#FFB454"))
+            setPadding(dp(2), dp(6), 0, dp(4))
         }
+        card.addView(autoProfileHint)
+        autoProfileBtn = smallButton("ВКЛЮЧИТЬ АВТОПРОФИЛЬ") {
+            if (engine()?.enableAutoProfiles() == false) {
+                Toast.makeText(activity, "Устройство не определено", Toast.LENGTH_SHORT).show()
+            }
+            sync()
+        }
+        card.addView(autoProfileBtn)
 
         // Пресеты
         val presetHeader = LinearLayout(activity).apply {
@@ -338,7 +339,57 @@ class ProEqPanel(
         presetScroll.addView(presetRow)
         card.addView(presetScroll)
 
+        // Захват звука работает только с Android 10 и только по согласию пользователя
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) buildExperiments(card)
+
         return card
+    }
+
+    private fun buildExperiments(card: LinearLayout) {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val toggle = smallButton("ЭКСПЕРИМЕНТЫ ▸") {}
+        toggle.setOnClickListener {
+            val open = box.visibility != View.VISIBLE
+            box.visibility = if (open) View.VISIBLE else View.GONE
+            toggle.text = if (open) "ЭКСПЕРИМЕНТЫ ▾" else "ЭКСПЕРИМЕНТЫ ▸"
+        }
+        (toggle.layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        card.addView(toggle)
+
+        box.addView(TextView(activity).apply {
+            text = "Эквалайзер для звука других приложений. Android не даёт заглушить оригинал, " +
+                "поэтому звук слышен дважды."
+            textSize = 11f
+            setTextColor(Color.parseColor("#8A94B0"))
+            setPadding(dp(2), dp(8), 0, dp(4))
+        })
+        captureStatus = TextView(activity).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#C8D2EC"))
+            setPadding(dp(2), 0, 0, dp(6))
+        }
+        box.addView(captureStatus)
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(smallButton("НАЧАТЬ ЗАХВАТ") {
+            activity.startActivity(Intent(activity, CaptureEqActivity::class.java))
+        })
+        row.addView(smallButton("ОСТАНОВИТЬ") {
+            if (CaptureEqService.running) {
+                activity.startService(
+                    Intent(activity, CaptureEqService::class.java).setAction(CaptureEqService.ACTION_STOP)
+                )
+            }
+        })
+        box.addView(row)
+        card.addView(box)
+    }
+
+    private fun updateCaptureStatus() {
+        val text = "Захват: ${CaptureEqService.status}"
+        captureStatus?.let { if (it.text.toString() != text) it.text = text }
     }
 
     // ==================== СИНХРОНИЗАЦИЯ С ДВИЖКОМ ====================
@@ -403,7 +454,16 @@ class ProEqPanel(
 
             profileInfo.text = diagnosticsText(e)
             saveProfileBtn.isEnabled = e.activeDeviceKey != null
-            resetProfileBtn.isEnabled = e.manualOverride
+            resetProfileBtn.isEnabled = e.manualOverride && e.hasDeviceProfile
+            val manualVisibility = if (e.manualOverride) View.VISIBLE else View.GONE
+            autoProfileHint.visibility = manualVisibility
+            autoProfileBtn.visibility = manualVisibility
+            autoProfileHint.text = if (e.hasDeviceProfile) {
+                "Автопрофиль выключен: настройки изменены вручную. Включите, чтобы вернуть профиль этого устройства."
+            } else {
+                "Автопрофиль выключен: настройки изменены вручную. Включите, чтобы сохранить их для этого устройства " +
+                    "и переключать EQ при смене наушников."
+            }
 
             rebuildPresets(e)
         } finally {
@@ -418,7 +478,7 @@ class ProEqPanel(
             EqSource.DEVICE_PROFILE -> "профиль устройства"
             EqSource.DEFAULT -> "настройки по умолчанию"
         }
-        val device = e.activeDeviceKey ?: "не определено (автоматического переключения пока нет)"
+        val device = e.activeDeviceKey ?: "не определено"
         return "Источник: $source\n" +
             "Устройство: $device\n" +
             "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) · обработка: KOLIR PRO EQ внутри плеера"

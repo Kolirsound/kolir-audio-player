@@ -50,10 +50,12 @@ class CaptureEqService : Service() {
         private const val PREFS_NAME = "kolir_pro_eq_prefs"
         private const val KEY_SETTINGS = "settings"
 
+        private const val STOPPED = "остановлен"
+
         /** Состояние для панели: идёт ли захват и краткий текст для диагностики. */
         @Volatile var running = false
             private set
-        @Volatile var status = "остановлен"
+        @Volatile var status = STOPPED
             private set
     }
 
@@ -62,12 +64,13 @@ class CaptureEqService : Service() {
     private var track: AudioTrack? = null
     private var worker: Thread? = null
     private val dsp = ProEqDsp()
+    private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopCapture()
+            stopCapture(STOPPED)
             return START_NOT_STICKY
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -75,12 +78,17 @@ class CaptureEqService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        startForegroundCompat()
+        try {
+            startForegroundCompat()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Foreground не разрешён", e)
+            stopCapture("не запущен: система не разрешила фоновую работу")
+            return START_NOT_STICKY
+        }
         val code = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
         val data = intent?.getParcelableExtraCompat(EXTRA_DATA)
         if (code == 0 || data == null) {
-            status = "нет согласия на захват"
-            stopSelf()
+            stopCapture("не запущен: нет согласия на захват")
             return START_NOT_STICKY
         }
         startCapture(code, data)
@@ -97,7 +105,7 @@ class CaptureEqService : Service() {
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.i(TAG, "Доступ к захвату отозван пользователем")
-                    stopCapture()
+                    if (running) stopCapture("остановлен: доступ к захвату отозван")
                 }
             }, Handler(Looper.getMainLooper()))
 
@@ -152,8 +160,7 @@ class CaptureEqService : Service() {
             worker = Thread({ loop(rec, tr) }, "kolir-capture-eq").apply { start() }
         } catch (e: Throwable) {
             Log.w(TAG, "Захват не запущен", e)
-            status = "не запущен: ${e.javaClass.simpleName}"
-            stopCapture()
+            stopCapture("не запущен: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -164,6 +171,7 @@ class CaptureEqService : Service() {
             if (n <= 0) {
                 if (n < 0) {
                     Log.w(TAG, "Ошибка чтения AudioRecord: $n")
+                    Handler(Looper.getMainLooper()).post { if (running) stopCapture("остановлен: ошибка чтения звука ($n)") }
                     break
                 }
                 continue
@@ -173,9 +181,12 @@ class CaptureEqService : Service() {
         }
     }
 
-    private fun stopCapture() {
+    /** [reason] остаётся на панели, поэтому повторная остановка (onStop, onDestroy) его не затирает. */
+    private fun stopCapture(reason: String) {
+        if (stopping) return
+        stopping = true
         running = false
-        status = "остановлен"
+        status = reason
         runCatching { worker?.join(500) }
         worker = null
         runCatching { record?.stop() }
@@ -188,10 +199,11 @@ class CaptureEqService : Service() {
         projection = null
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
+        stopping = false
     }
 
     override fun onDestroy() {
-        stopCapture()
+        if (running) stopCapture(STOPPED)
         super.onDestroy()
     }
 
