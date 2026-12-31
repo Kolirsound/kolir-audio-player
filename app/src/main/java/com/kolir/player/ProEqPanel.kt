@@ -161,6 +161,9 @@ class ProEqPanel(
         }
         card.addView(meterView)
 
+        // Наверху, чтобы включать без долгой прокрутки
+        buildExternal(card)
+
         // Выбор полосы
         val bandScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
@@ -342,8 +345,6 @@ class ProEqPanel(
         presetRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         presetScroll.addView(presetRow)
         card.addView(presetScroll)
-
-        buildExternal(card)
 
         // Захват звука работает только с Android 10 и только по согласию пользователя
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) buildExperiments(card)
