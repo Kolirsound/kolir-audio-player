@@ -1,6 +1,7 @@
 // Copyright (c) 2026 KOLAB. All rights reserved.
 package com.kolir.player
 
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -136,8 +137,8 @@ class ProEqDsp {
         var idle = true
     }
 
-    @Volatile
-    private var pending: ProEqSettings? = ProEqSettings.flat()
+    /** Пишет главный поток, забирает аудиопоток. Забираем одним действием, чтобы не стереть более новое значение. */
+    private val pending = AtomicReference<ProEqSettings?>(ProEqSettings.flat())
     private var applied: ProEqSettings = ProEqSettings.flat()
 
     private var sampleRate = 48000
@@ -164,7 +165,7 @@ class ProEqDsp {
     }
 
     fun setSettings(settings: ProEqSettings) {
-        pending = settings
+        pending.set(settings)
     }
 
     fun configure(rate: Int, channelCount: Int) {
@@ -177,9 +178,7 @@ class ProEqDsp {
         }
         limiter = LookaheadLimiter(rate, channelCount)
         // Новый формат: сразу встаём в целевое положение без плавного перехода
-        val s = pending ?: applied
-        pending = null
-        applyTargets(s, snap = true)
+        applyTargets(pending.getAndSet(null) ?: applied, snap = true)
     }
 
     fun reset() {
@@ -276,10 +275,7 @@ class ProEqDsp {
 
     /** Обрабатывает [frames] кадров interleaved float-буфера на месте. */
     fun process(buf: FloatArray, frames: Int) {
-        pending?.let {
-            pending = null
-            applyTargets(it, snap = false)
-        }
+        pending.getAndSet(null)?.let { applyTargets(it, snap = false) }
         val n = frames * channels
         if (dry.size < n) dry = FloatArray(n)
         var inPeak = 0f

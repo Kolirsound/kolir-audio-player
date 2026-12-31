@@ -23,15 +23,14 @@ jobs:
           distribution: 'temurin'
 
       - name: Set up Gradle
+        # Версия Gradle задана в gradle/wrapper/gradle-wrapper.properties: одна и та же локально и здесь
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
 
       - name: Unit tests
-        run: gradle testDebugUnitTest
+        run: ./gradlew testDebugUnitTest
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

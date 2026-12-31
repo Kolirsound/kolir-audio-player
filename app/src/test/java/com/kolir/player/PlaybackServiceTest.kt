@@ -195,4 +195,41 @@ class PlaybackServiceTest {
             }
         }
     }
+
+    /** Пока станция подключается, кнопка должна останавливать её, а не «включать» ещё раз. */
+    @Test
+    fun buttonStopsStationThatIsStillLoading() {
+        service.playSingle(station(silentPort()))
+        waitFor("загрузка") { service.isPreparing }
+        service.togglePlayPause()
+        waitFor("пауза") { !service.isPreparing }
+    }
+
+    /** Соединение оборвалось уже после паузы: радио не должно включиться само. */
+    @Test
+    fun errorAfterPauseDoesNotTurnTheRadioOn() {
+        service.playSingle(station(deadPort()))
+        service.pause()
+        waitFor("ошибка", stepMs = 100) { service.playbackLogText().contains(PlaybackLog.Kind.ERROR.label) }
+        assertFalse(service.isReconnecting)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30))
+        assertFalse(service.isPreparing)
+        assertFalse(reconnectLockHeld())
+    }
+
+    private fun errors() = service.playbackLogText().split(PlaybackLog.Kind.ERROR.label).size - 1
+
+    /** Все файлы удалены, повтор включён: после одного круга плеер останавливается, а не крутит ошибки. */
+    @Test
+    fun missingFilesAreTriedOnceEach() {
+        val files = (1..3).map { MediaItem(it.toLong(), "Файл $it", "", "file:///missing/$it.mp3", 1000, isStream = false) }
+        service.playQueue(files, 0)
+        waitFor("три ошибки", stepMs = 50) { errors() >= 3 }
+        repeat(200) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(50))
+            Thread.sleep(5)
+        }
+        assertEquals(3, errors())
+        assertFalse(service.isPreparing)
+    }
 }
