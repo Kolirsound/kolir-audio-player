@@ -529,6 +529,7 @@ class PlaybackService : MediaSessionService() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            ExternalEqService.setOwnPlaying(isPlaying)
             mainHandler.removeCallbacks(periodicSave)
             if (!isPlaying && fading && player.playbackState != Player.STATE_BUFFERING) cancelCrossfade()
             scheduleCrossfadeTick()
@@ -747,6 +748,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        ExternalEqService.setOwnPlaying(false)
         saveQueue()
         cancelReconnect()
         mainHandler.removeCallbacks(watchdogTick)

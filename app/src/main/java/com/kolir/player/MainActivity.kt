@@ -71,6 +71,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
 
     private lateinit var mediaRepository: MediaRepository
     private var playbackService: PlaybackService? = null
+    /** Ссылка из «Поделиться», пока служба воспроизведения ещё не подключилась. */
+    private var pendingStreamUrl: String? = null
     private var isServiceBound = false
 
     // Данные вкладок
@@ -215,6 +217,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             syncDspUiFromEngine()
             crossfadeSeek.progress = service.crossfadeSec
             crossfadeLabel.text = Crossfade.label(service.crossfadeSec)
+            if (pendingStreamUrl != null) playPendingStream()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -240,6 +243,58 @@ class MainActivity : Activity(), PlaybackService.Listener {
         updateRadioUi()
         updatePlaylistsUi()
         uiHandler.post(progressTicker)
+        // После поворота экрана или возврата из списка недавних ссылка уже была открыта
+        if (savedInstanceState == null) openStreamFrom(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openStreamFrom(intent)
+    }
+
+    /** Ссылка из «Поделиться» или из браузера: сохраняем в «Мои потоки» и сразу играем через KOLIR PRO EQ. */
+    private fun openStreamFrom(intent: Intent?) {
+        intent ?: return
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> return
+        }
+        val url = StreamLink.extract(text)
+        if (url == null) {
+            Toast.makeText(this, "В сообщении нет ссылки на поток", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (StreamLink.isServicePage(url)) {
+            Toast.makeText(
+                this,
+                "Это страница сервиса, а не поток. Слушайте в его приложении и включите в EQ «Звук других приложений».",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        val title = StreamLink.titleFor(url, intent.getStringExtra(Intent.EXTRA_SUBJECT))
+        ioExecutor.execute {
+            val stream = StreamLink.resolve(url)
+            uiHandler.post {
+                if (isDestroyed) return@post
+                streams = mediaRepository.addStream(title, stream)
+                updateRadioUi()
+                pendingStreamUrl = stream
+                playPendingStream()
+            }
+        }
+    }
+
+    /** Служба подключается не сразу: до этого ссылка ждёт. */
+    private fun playPendingStream() {
+        val service = playbackService ?: return
+        val index = streams.indexOfFirst { it.uriString == pendingStreamUrl }
+        pendingStreamUrl = null
+        if (index < 0) return
+        service.playQueue(streams, index)
+        switchTab(0)
     }
 
     override fun onResume() {
