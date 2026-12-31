@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <!-- Эксперимент захвата звука (Фаза 2), Android 14+ требует отдельное разрешение -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- Эквалайзер для других приложений: для такой службы у Android 14+ нет отдельного типа -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -17,6 +19,14 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Нужно Visualizer для спектра и AI EQ; микрофон не записывается -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Чтобы показать имя приложения, на которое действует эквалайзер, а не имя его пакета (Android 11+) -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -36,7 +46,34 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- «Поделиться» ссылкой на поток из браузера или мессенджера -->
+            <intent-filter android:label="Слушать в KOLIR">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- Ссылка на аудиопоток, открытая в другом приложении -->
+            <intent-filter android:label="Слушать в KOLIR">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/x-mpegurl" />
+            </intent-filter>
         </activity>
+
+        <!-- Эквалайзер для звука других приложений: системный эффект, без записи звука -->
+        <service
+            android:name="com.kolir.player.ExternalEqService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Equalizer applied to audio sessions of other apps at the user's request" />
+        </service>
 
         <!-- Эксперимент захвата звука: запускается только по согласию пользователя -->
         <service

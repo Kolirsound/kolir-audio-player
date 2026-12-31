@@ -20,8 +20,8 @@ class AudioDspEngine(context: Context) {
 
     companion object {
         private const val TAG = "KolirDsp"
-        private const val PREFS_NAME = "kolir_pro_eq_prefs"
-        private const val KEY_SETTINGS = "settings"
+        const val PREFS_NAME = "kolir_pro_eq_prefs"
+        const val KEY_SETTINGS = "settings"
         private const val KEY_DEVICE_PROFILES = "device_profiles"
         private const val KEY_MANUAL = "manual_override"
         private const val KEY_DEFAULT = "default_settings"
@@ -177,6 +177,7 @@ class AudioDspEngine(context: Context) {
     fun updateBand(index: Int, band: EqBand) = updateSettings(settings.withBand(index, band))
 
     fun setBypass(bypass: Boolean) {
+        ExternalEqService.setBypass(bypass)
         settings = settings.copy(bypass = bypass)
         dsp.setSettings(settings)
         notifyStateChanged()

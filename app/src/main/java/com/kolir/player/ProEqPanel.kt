@@ -76,11 +76,15 @@ class ProEqPanel(
     private lateinit var autoProfileHint: TextView
     private lateinit var autoProfileBtn: Button
     private var captureStatus: TextView? = null
+    private var externalSwitch: Switch? = null
+    private var externalAllSwitch: Switch? = null
+    private var externalStatus: TextView? = null
 
     private val meterTick = object : Runnable {
         override fun run() {
             engine()?.dsp?.let { meterView.update(it.inputPeakDb, it.outputPeakDb, it.gainReductionDb) }
             updateCaptureStatus()
+            updateExternal()
             handler.postDelayed(this, 33L)
         }
     }
@@ -156,6 +160,9 @@ class ProEqPanel(
             }
         }
         card.addView(meterView)
+
+        // Наверху, чтобы включать без долгой прокрутки
+        buildExternal(card)
 
         // Выбор полосы
         val bandScroll = HorizontalScrollView(activity).apply {
@@ -345,6 +352,72 @@ class ProEqPanel(
         return card
     }
 
+    /** EQ для YouTube Music, Spotify и других приложений: обрабатывает сам Android, второго звука нет. */
+    private fun buildExternal(card: LinearLayout) {
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            background = card("#0E111C", "#273152", 12)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        box.addView(TextView(activity).apply {
+            text = "ЗВУК ДРУГИХ ПРИЛОЖЕНИЙ"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#8A94B0"))
+        })
+        if (ExternalEqService.supported) {
+            externalSwitch = switch("Эквалайзер для других приложений") { on -> startExternal(on, false) }
+            externalAllSwitch = switch("Весь звук телефона") { all -> startExternal(true, all) }
+            box.addView(externalSwitch)
+            box.addView(externalAllSwitch)
+        }
+        externalStatus = TextView(activity).apply {
+            text = if (ExternalEqService.supported) "" else "Нужен Android 9 или новее"
+            textSize = 11f
+            setTextColor(Color.parseColor("#C8D2EC"))
+        }
+        box.addView(externalStatus)
+        if (ExternalEqService.supported) {
+            box.addView(TextView(activity).apply {
+                text = "Действует та же кривая и кнопка A/B. Если приложение не появилось в строке выше, " +
+                    "включите «Весь звук телефона». Другие эквалайзеры на это время выключите."
+                textSize = 11f
+                setTextColor(Color.parseColor("#8A94B0"))
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+        card.addView(box)
+    }
+
+    private fun startExternal(on: Boolean, all: Boolean) {
+        if (on) {
+            engine()?.savePreferences()
+            val intent = ExternalEqService.intent(activity, all)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) activity.startForegroundService(intent)
+            else activity.startService(intent)
+        } else {
+            activity.stopService(Intent(activity, ExternalEqService::class.java))
+        }
+    }
+
+    private fun updateExternal() {
+        val main = externalSwitch ?: return
+        val all = externalAllSwitch ?: return
+        val on = ExternalEqService.running
+        val wasUpdating = updating
+        updating = true
+        if (main.isChecked != on) main.isChecked = on
+        if (all.isChecked != ExternalEqService.allSound) all.isChecked = ExternalEqService.allSound
+        all.visibility = if (on) View.VISIBLE else View.GONE
+        updating = wasUpdating
+        val text = "Состояние: ${ExternalEqService.status}"
+        externalStatus?.let { if (it.text.toString() != text) it.text = text }
+    }
+
     private fun buildExperiments(card: LinearLayout) {
         val box = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -360,8 +433,8 @@ class ProEqPanel(
         card.addView(toggle)
 
         box.addView(TextView(activity).apply {
-            text = "Эквалайзер для звука других приложений. Android не даёт заглушить оригинал, " +
-                "поэтому звук слышен дважды."
+            text = "Захват звука других приложений через запись. Android не даёт заглушить оригинал, " +
+                "поэтому звук слышен дважды. Для обычного прослушивания включите переключатель выше."
             textSize = 11f
             setTextColor(Color.parseColor("#8A94B0"))
             setPadding(dp(2), dp(8), 0, dp(4))
