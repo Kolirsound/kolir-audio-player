@@ -63,6 +63,27 @@
                 <data android:mimeType="application/vnd.apple.mpegurl" />
                 <data android:mimeType="application/x-mpegurl" />
             </intent-filter>
+            <!-- Аудиофайл или плейлист с устройства: «Открыть с помощью» из «Загрузок», мессенджера, файлового менеджера -->
+            <intent-filter android:label="Слушать в KOLIR">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/pls+xml" />
+            </intent-filter>
+            <!-- «Поделиться» одним или несколькими аудиофайлами или плейлистом -->
+            <intent-filter android:label="Слушать в KOLIR">
+                <action android:name="android.intent.action.SEND" />
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/x-mpegurl" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/pls+xml" />
+            </intent-filter>
         </activity>
 
         <!-- Эквалайзер для звука других приложений: системный эффект, без записи звука -->

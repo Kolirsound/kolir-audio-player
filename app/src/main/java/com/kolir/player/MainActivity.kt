@@ -48,6 +48,7 @@ import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -73,6 +74,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private var playbackService: PlaybackService? = null
     /** Ссылка из «Поделиться», пока служба воспроизведения ещё не подключилась. */
     private var pendingStreamUrl: String? = null
+    /** Треки из открытых файлов или плейлиста ждут, пока подключится служба. */
+    private var pendingQueue: List<MediaItem>? = null
     private var isServiceBound = false
 
     // Данные вкладок
@@ -218,6 +221,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             crossfadeSeek.progress = service.crossfadeSec
             crossfadeLabel.text = Crossfade.label(service.crossfadeSec)
             if (pendingStreamUrl != null) playPendingStream()
+            if (pendingQueue != null) playPendingQueue()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -256,6 +260,11 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun openStreamFrom(intent: Intent?) {
         intent ?: return
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val files = localUrisFrom(intent)
+        if (files.isNotEmpty()) {
+            openLocalFiles(files, intent.type)
+            return
+        }
         val text = when (intent.action) {
             Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
             Intent.ACTION_VIEW -> intent.dataString
@@ -285,6 +294,116 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 playPendingStream()
             }
         }
+    }
+
+    /** Аудиофайлы и плейлисты с устройства: «Открыть с помощью» и «Поделиться» одним или несколькими файлами. */
+    private fun localUrisFrom(intent: Intent): List<Uri> {
+        fun local(uri: Uri?) = uri?.takeIf { it.scheme == "content" || it.scheme == "file" }
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> listOfNotNull(local(intent.data))
+            Intent.ACTION_SEND -> listOfNotNull(local(streamExtra(intent)))
+            Intent.ACTION_SEND_MULTIPLE -> streamListExtra(intent).mapNotNull { local(it) }
+            else -> emptyList()
+        }
+    }
+
+    private fun streamExtra(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else @Suppress("DEPRECATION") intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+
+    private fun streamListExtra(intent: Intent): List<Uri> =
+        (if (Build.VERSION.SDK_INT >= 33) intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else @Suppress("DEPRECATION") intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)) ?: emptyList()
+
+    /**
+     * Открытые файлы становятся очередью. Строки плейлиста ищутся рядом с ним (file://) или по имени файла
+     * среди музыки устройства, ссылки играют как потоки. Плейлист сохраняется в «Плейлисты».
+     */
+    private fun openLocalFiles(uris: List<Uri>, mime: String?) {
+        ioExecutor.execute {
+            val queue = ArrayList<MediaItem>()
+            var missing = 0
+            var listName: String? = null
+            var listId: String? = null
+            for (uri in uris) {
+                val name = mediaRepository.displayName(uri)
+                val isList = PlaylistFile.isPlaylistName(name) || PlaylistFile.isPlaylistName(uri.path) ||
+                    (uris.size == 1 && PlaylistFile.isPlaylistMime(mime))
+                if (!isList) {
+                    keepReadAccess(uri)
+                    queue += mediaRepository.createLocalItemFromUri(uri)
+                    continue
+                }
+                val text = mediaRepository.readText(uri)
+                if (text == null || PlaylistFile.isHls(text)) {
+                    if (text == null) missing++ else queue += mediaRepository.createLocalItemFromUri(uri)
+                    continue
+                }
+                val entries = PlaylistFile.parse(text)
+                val listPath = if (uri.scheme == "file") uri.path else null
+                val byName = mediaRepository.findByFileNames(
+                    entries.filterNot { PlaylistFile.isRemote(it.location) }.map { PlaylistFile.fileName(it.location) }
+                )
+                for (e in entries) {
+                    if (PlaylistFile.isRemote(e.location)) {
+                        queue += mediaRepository.remoteItem(e.location, e.title)
+                        continue
+                    }
+                    val file = PlaylistFile.resolvePath(listPath, e.location)?.let(::File)?.takeIf { it.isFile && it.canRead() }
+                    val item = if (file != null) {
+                        MediaItem(
+                            id = file.path.hashCode().toLong(),
+                            title = e.title ?: file.nameWithoutExtension,
+                            artist = "Файл на устройстве",
+                            uriString = Uri.fromFile(file).toString(),
+                            durationMs = e.durationSec * 1000,
+                            isStream = false
+                        )
+                    } else {
+                        byName[PlaylistFile.fileName(e.location)]
+                    }
+                    if (item != null) queue += item else missing++
+                }
+                listName = PlaylistFile.displayName(name)
+                listId = "file:" + (name ?: uri.toString()).lowercase(Locale.ROOT)
+            }
+            uiHandler.post {
+                if (isDestroyed) return@post
+                if (queue.isEmpty()) {
+                    if (!hasStoragePermission()) {
+                        Toast.makeText(this, "Плейлист ссылается на файлы устройства. Разрешите доступ к музыке и откройте его снова.", Toast.LENGTH_LONG).show()
+                        requestNeededPermissions()
+                    } else {
+                        Toast.makeText(this, "Не нашёл эти треки на устройстве. Положите их в одну папку с плейлистом, например «Загрузки».", Toast.LENGTH_LONG).show()
+                    }
+                    return@post
+                }
+                val id = listId
+                if (id != null) updatePlaylists(playlists.upsert(id, listName ?: "", queue))
+                val what = listName?.let { "«$it»: ${queue.size} тр." } ?: "Треков: ${queue.size}"
+                Toast.makeText(this, if (missing > 0) "$what, не найдено: $missing" else what, Toast.LENGTH_LONG).show()
+                pendingQueue = queue
+                playPendingQueue()
+            }
+        }
+    }
+
+    /** Доступ к файлу из «Поделиться» живёт, пока открыт плеер; где можно, сохраняем его надолго. */
+    private fun keepReadAccess(uri: Uri) {
+        if (uri.scheme != "content") return
+        try {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Throwable) {
+            // Источник не даёт постоянного доступа: файл играет, пока он доступен
+        }
+    }
+
+    private fun playPendingQueue() {
+        val service = playbackService ?: return
+        val queue = pendingQueue ?: return
+        pendingQueue = null
+        service.playQueue(queue, 0)
+        switchTab(0)
     }
 
     /** Служба подключается не сразу: до этого ссылка ждёт. */
