@@ -177,6 +177,71 @@ class MediaRepository(context: Context) {
         )
     }
 
+    /** Имя открытого файла (для content:// из «Поделиться» или «Открыть с помощью»). */
+    fun displayName(uri: Uri): String? =
+        if (uri.scheme == "file") uri.lastPathSegment else queryDisplayName(uri)
+
+    /** Текст файла плейлиста, не больше [PlaylistFile.MAX_BYTES]. null, если файл не читается. */
+    fun readText(uri: Uri): String? = try {
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(PlaylistFile.MAX_BYTES)
+            var n = 0
+            while (n < buf.size) {
+                val r = input.read(buf, n, buf.size - n)
+                if (r < 0) break
+                n += r
+            }
+            String(buf, 0, n, Charsets.UTF_8)
+        }
+    } catch (e: Throwable) {
+        Log.w(TAG, "readText: плейлист не читается", e)
+        null
+    }
+
+    /**
+     * Треки устройства по именам файлов: так находятся строки плейлиста вида «koliada-k01.mp3»,
+     * когда папку плейлиста узнать нельзя. Нужен доступ к музыке; без него карта пустая.
+     */
+    fun findByFileNames(names: Collection<String>): Map<String, MediaItem> {
+        val wanted = names.filter { it.isNotBlank() }.distinct()
+        if (wanted.isEmpty()) return emptyMap()
+        val found = HashMap<String, MediaItem>()
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME, MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.ALBUM_ID
+        )
+        try {
+            wanted.chunked(200).forEach { chunk ->
+                val selection = "${MediaStore.Audio.Media.DISPLAY_NAME} IN (${chunk.joinToString(",") { "?" }})"
+                appContext.contentResolver.query(
+                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, projection, selection, chunk.toTypedArray(), null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0)
+                        val name = c.getString(1) ?: continue
+                        if (found.containsKey(name)) continue
+                        found[name] = MediaItem(
+                            id = id,
+                            title = c.getString(2)?.takeIf { it.isNotBlank() } ?: name.substringBeforeLast('.'),
+                            artist = c.getString(3)?.takeIf { it.isNotBlank() && it != "<unknown>" } ?: UNKNOWN_ARTIST,
+                            uriString = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString(),
+                            durationMs = c.getLong(4).toInt(),
+                            isStream = false,
+                            artUriString = c.getLong(5).takeIf { it > 0 }?.let { ContentUris.withAppendedId(ALBUM_ART_URI, it).toString() }
+                        )
+                    }
+                }
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "findByFileNames: нет доступа к музыке", e)
+        }
+        return found
+    }
+
+    /** Строка плейлиста со ссылкой: поток с заголовком из плейлиста. */
+    fun remoteItem(url: String, title: String?): MediaItem =
+        streamItem(url.hashCode().toLong(), title ?: url.substringAfter("://").substringBefore('/'), url)
+
     private fun queryDisplayName(uri: Uri): String? {
         return try {
             appContext.contentResolver

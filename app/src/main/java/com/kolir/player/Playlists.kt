@@ -60,6 +60,14 @@ data class Playlists(val all: List<Playlist>) {
         return copy(all = all + Playlist(id, clean, emptyList()))
     }
 
+    /** Плейлист из открытого файла: создаётся или заменяется целиком, повторы убираются. */
+    fun upsert(id: String, name: String, items: List<MediaItem>): Playlists {
+        if (id == FAVORITES_ID) return this
+        val clean = name.trim().ifBlank { "Плейлист ${all.size}" }
+        val list = Playlist(id, clean, items.distinctBy { it.key })
+        return if (byId(id) == null) copy(all = all + list) else map(id) { list }
+    }
+
     fun rename(id: String, name: String): Playlists {
         if (id == FAVORITES_ID || name.isBlank()) return this
         return map(id) { it.copy(name = name.trim()) }
