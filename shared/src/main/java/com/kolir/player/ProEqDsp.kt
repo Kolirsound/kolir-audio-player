@@ -61,50 +61,61 @@ class LookaheadLimiter(sampleRate: Int, private val channels: Int, lookaheadMs: 
         gain = 1f
     }
 
-    private fun dqSize() = (dqTail - dqHead + dqValue.size) % dqValue.size
-
     /** Обрабатывает [frames] кадров interleaved-буфера на месте. */
     fun process(buf: FloatArray, frames: Int) {
-        val cap = dqValue.size
-        var blockMin = 1f
+        val values = dqValue
+        val indexes = dqIndex
+        val cap = values.size
         val ceil = ceiling
+        val limiting = enabled
+        val limit = if (limiting) ceil else 1f
+        var blockMin = 1f
+        // Состояние на время блока в локальных переменных: в цикле нет ни вызовов, ни деления с остатком
+        var g = gain
+        var head = dqHead
+        var tail = dqTail
+        var write = writePos
+        var index = sampleIndex
         for (f in 0 until frames) {
             val base = f * channels
             var peak = 0f
             for (ch in 0 until channels) {
-                val x = buf[base + ch]
-                val a = abs(x)
+                val a = abs(buf[base + ch])
                 if (a > peak) peak = a
             }
-            val required = if (enabled && peak > ceil) ceil / peak else 1f
+            val required = if (limiting && peak > ceil) ceil / peak else 1f
 
             // Скользящий минимум за окно упреждения
-            while (dqSize() > 0) {
-                val last = (dqTail - 1 + cap) % cap
-                if (dqValue[last] >= required) dqTail = last else break
+            while (tail != head) {
+                val last = if (tail == 0) cap - 1 else tail - 1
+                if (values[last] >= required) tail = last else break
             }
-            dqValue[dqTail] = required
-            dqIndex[dqTail] = sampleIndex
-            dqTail = (dqTail + 1) % cap
-            while (dqIndex[dqHead] <= sampleIndex - size) dqHead = (dqHead + 1) % cap
-            val target = dqValue[dqHead]
+            values[tail] = required
+            indexes[tail] = index
+            tail = if (tail == cap - 1) 0 else tail + 1
+            while (indexes[head] <= index - size) head = if (head == cap - 1) 0 else head + 1
+            val target = values[head]
 
-            gain += (target - gain) * (if (target < gain) attackCoef else releaseCoef)
-            if (gain < blockMin) blockMin = gain
+            g += (target - g) * (if (target < g) attackCoef else releaseCoef)
+            if (g < blockMin) blockMin = g
 
             // Задержка: выходной сэмпл — тот, что пришёл lookahead кадров назад
-            val readPos = (writePos + 1) % size
+            val read = if (write == size - 1) 0 else write + 1
             for (ch in 0 until channels) {
                 val line = delay[ch]
-                line[writePos] = buf[base + ch]
-                var y = line[readPos] * gain
-                val limit = if (enabled) ceil else 1f
+                line[write] = buf[base + ch]
+                var y = line[read] * g
                 if (y > limit) y = limit else if (y < -limit) y = -limit
                 buf[base + ch] = y
             }
-            writePos = readPos
-            sampleIndex++
+            write = read
+            index++
         }
+        gain = g
+        dqHead = head
+        dqTail = tail
+        writePos = write
+        sampleIndex = index
         minGainInBlock = blockMin
     }
 }
@@ -151,7 +162,8 @@ class ProEqDsp {
     private var wet = 1.0
     private var targetWet = 1.0
     private var smoothK = 0.0
-    private var dry = FloatArray(0)
+    /** Один канал текущего блока. */
+    private val line = DoubleArray(BLOCK)
 
     @Volatile var inputPeakDb = -120f
         private set
@@ -255,6 +267,8 @@ class ProEqDsp {
     }
 
     private fun stepSmoothing(slot: Slot) {
+        // Полоса уже пришла к цели, считать логарифмы 1500 раз в секунду незачем
+        if (!slot.dirty && slot.freq == slot.targetFreq && slot.q == slot.targetQ && slot.gain == slot.targetGain) return
         val k = smoothK
         val df = ln(slot.targetFreq) - ln(slot.freq)
         val dq = ln(slot.targetQ) - ln(slot.q)
@@ -273,17 +287,16 @@ class ProEqDsp {
         slot.idle = nowIdle
     }
 
-    /** Обрабатывает [frames] кадров interleaved float-буфера на месте. */
+    /**
+     * Обрабатывает [frames] кадров interleaved float-буфера на месте.
+     *
+     * Каждая полоса проходит сразу весь блок, а не все полосы каждый отсчёт. Результат тот же до бита,
+     * а вызовов в секунду не миллионы, а тысячи: на слабом телефоне звук успевает заполнить запас.
+     */
     fun process(buf: FloatArray, frames: Int) {
         pending.getAndSet(null)?.let { applyTargets(it, snap = false) }
         val n = frames * channels
-        if (dry.size < n) dry = FloatArray(n)
-        var inPeak = 0f
-        for (i in 0 until n) {
-            val a = abs(buf[i])
-            if (a > inPeak) inPeak = a
-            dry[i] = buf[i]
-        }
+        val inPeak = peakOf(buf, n)
 
         var start = 0
         while (start < frames) {
@@ -293,19 +306,31 @@ class ProEqDsp {
             val pStep = if (abs(dp) > 1e-6) dp * smoothK / len else 0.0
             val dw = targetWet - wet
             val wStep = if (abs(dw) > 1e-6) dw * smoothK * 2.0 / len else 0.0
-            for (f in start until start + len) {
-                preampLin += pStep
-                wet = (wet + wStep).coerceIn(0.0, 1.0)
-                val base = f * channels
-                for (ch in 0 until channels) {
-                    val x = dry[base + ch].toDouble()
-                    var y = x * preampLin
-                    for (slot in slots) {
-                        if (!slot.idle) y = slot.states[ch].process(y, slot.coefs)
-                    }
-                    buf[base + ch] = (y * wet + x * (1.0 - wet)).toFloat()
+            var pre = preampLin
+            var mix = wet
+            for (ch in 0 until channels) {
+                val first = start * channels + ch
+                pre = preampLin
+                var i = first
+                for (k in 0 until len) {
+                    pre += pStep
+                    line[k] = buf[i].toDouble() * pre
+                    i += channels
+                }
+                for (slot in slots) {
+                    if (!slot.idle) slot.states[ch].process(line, len, slot.coefs)
+                }
+                mix = wet
+                i = first
+                for (k in 0 until len) {
+                    mix += wStep
+                    if (mix < 0.0) mix = 0.0 else if (mix > 1.0) mix = 1.0
+                    buf[i] = (line[k] * mix + buf[i].toDouble() * (1.0 - mix)).toFloat()
+                    i += channels
                 }
             }
+            preampLin = pre
+            wet = mix
             if (abs(targetWet - wet) < 1e-3) wet = targetWet
             if (abs(targetPreampLin - preampLin) < 1e-5) preampLin = targetPreampLin
             start += len
@@ -314,14 +339,18 @@ class ProEqDsp {
 
         limiter.process(buf, frames)
 
-        var outPeak = 0f
+        inputPeakDb = toDb(inPeak)
+        outputPeakDb = toDb(peakOf(buf, n))
+        gainReductionDb = toDb(limiter.minGainInBlock)
+    }
+
+    private fun peakOf(buf: FloatArray, n: Int): Float {
+        var peak = 0f
         for (i in 0 until n) {
             val a = abs(buf[i])
-            if (a > outPeak) outPeak = a
+            if (a > peak) peak = a
         }
-        inputPeakDb = toDb(inPeak)
-        outputPeakDb = toDb(outPeak)
-        gainReductionDb = toDb(limiter.minGainInBlock)
+        return peak
     }
 
     private fun toDb(lin: Float): Float = if (lin <= 1e-6f) -120f else (20.0 * log10(lin.toDouble())).toFloat()

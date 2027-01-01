@@ -21,11 +21,8 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.common.MediaItem as ExoMediaItem
@@ -70,6 +67,10 @@ class PlaybackService : MediaSessionService() {
         private const val KEY_INSTALL_ID = "reports_install_id"
         private const val REPORTS_SEND_DELAY_MS = 30_000L
         private const val REPORTS_RETRY_MS = 15 * 60_000L
+
+        /** Есть ли что играть, если плеер запустили кнопкой на наушниках. */
+        fun hasSavedQueue(context: Context): Boolean =
+            QueueSnapshot.fromJson(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_QUEUE, null)) != null
     }
 
     interface Listener {
@@ -87,6 +88,10 @@ class PlaybackService : MediaSessionService() {
     lateinit var dspEngine: AudioDspEngine
         private set
     private var eqDeviceWatcher: EqDeviceWatcher? = null
+
+    /** Запас звука и продолжение после обрыва Bluetooth. */
+    lateinit var soundGuard: SoundGuard
+        private set
 
     private lateinit var player: ExoPlayer
     private var mediaSession: MediaSession? = null
@@ -385,18 +390,7 @@ class PlaybackService : MediaSessionService() {
         releaseTail()
         // Хвост звучит через свою копию эквалайзера с теми же настройками
         val dsp = ProEqDsp().apply { setSettings(dspEngine.settings) }
-        val factory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(KolirEqAudioProcessor(dsp)))
-                .build()
-        }
-        val tail = ExoPlayer.Builder(this, factory)
+        val tail = ExoPlayer.Builder(this, soundGuard.renderersFactory(this, KolirEqAudioProcessor(dsp)))
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
                 /* handleAudioFocus= */ false
@@ -505,11 +499,26 @@ class PlaybackService : MediaSessionService() {
 
     fun playbackLogSummary(): String {
         if (!::playbackLog.isInitialized) return ""
-        val hour = 3_600_000L
-        val stalls = playbackLog.countSince(now(), hour, PlaybackLog.Kind.STALL)
-        val errors = playbackLog.countSince(now(), hour, PlaybackLog.Kind.ERROR, PlaybackLog.Kind.GIVE_UP)
-        val reconnects = playbackLog.countSince(now(), hour, PlaybackLog.Kind.RECONNECT)
-        return "За час: буферизаций $stalls, ошибок $errors, переподключений $reconnects. Сейчас: ${networkLabel()}."
+        fun count(vararg kinds: PlaybackLog.Kind) = playbackLog.countSince(now(), 3_600_000L, *kinds)
+        val stalls = count(PlaybackLog.Kind.STALL)
+        val errors = count(PlaybackLog.Kind.ERROR, PlaybackLog.Kind.GIVE_UP)
+        val reconnects = count(PlaybackLog.Kind.RECONNECT)
+        val diagnosis = SoundDiagnosis.text(
+            stalls, count(PlaybackLog.Kind.DROPOUT), count(PlaybackLog.Kind.BT_LOST),
+            headphones = soundGuard.headphones.takeIf { errors + reconnects == 0 && count(PlaybackLog.Kind.READY) > 0 }
+        )
+        return listOf(
+            "За час: буферизаций $stalls, ошибок $errors, переподключений $reconnects. Сейчас: ${networkLabel()}.", diagnosis
+        ).filter { it.isNotEmpty() }.joinToString("\n\n")
+    }
+
+    private fun onSoundEvent(event: SoundGuard.Event, detail: String) {
+        val kind = when (event) {
+            SoundGuard.Event.DROPOUT -> PlaybackLog.Kind.DROPOUT
+            SoundGuard.Event.LOST -> PlaybackLog.Kind.BT_LOST
+            SoundGuard.Event.RETURNED -> PlaybackLog.Kind.BT_BACK
+        }
+        logEvent(kind, "$detail • ${phoneLabel()}")
     }
 
     fun clearPlaybackLog() {
@@ -547,6 +556,9 @@ class PlaybackService : MediaSessionService() {
         override fun onMediaItemTransition(mediaItem: ExoMediaItem?, reason: Int) {
             val item = mediaItem?.localConfiguration?.tag as? MediaItem
             if (item != null) {
+                // Файлу с телефона сеть не нужна: не держим Wi-Fi на полной мощности рядом с Bluetooth
+                val online = item.isStream || item.uriString.startsWith("http")
+                player.setWakeMode(if (online) C.WAKE_MODE_NETWORK else C.WAKE_MODE_LOCAL)
                 val why = when (reason) {
                     Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> "автопереход"
                     Player.MEDIA_ITEM_TRANSITION_REASON_SEEK -> "выбор"
@@ -590,6 +602,13 @@ class PlaybackService : MediaSessionService() {
             cancelReconnect()
             stallStartedAt = 0L
             outageStartedAt = 0L
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            // На слух это такой же провал, как обрыв Bluetooth
+            if (playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS) {
+                logEvent(PlaybackLog.Kind.INFO, "звук на время забрало другое приложение или звонок")
+            }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -669,7 +688,12 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         dspEngine = AudioDspEngine(this)
-        eqDeviceWatcher = EqDeviceWatcher(this) { dspEngine.setActiveDevice(it) }.also { it.start() }
+        soundGuard = SoundGuard(this, ::onSoundEvent)
+        dspEngine.onEdited = { soundGuard.onEqualizerTouched() }
+        eqDeviceWatcher = EqDeviceWatcher(this) {
+            dspEngine.setActiveDevice(it)
+            soundGuard.onDevice(it)
+        }.also { it.start() }
         playbackLog = PlaybackLog.fromJson(getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getString(KEY_LOG, null))
 
         loadControl.mode = BufferMode.fromSeconds(prefs().getInt(KEY_BUFFER, 0))
@@ -684,20 +708,6 @@ class PlaybackService : MediaSessionService() {
             ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, RECONNECT_LOCK_TAG)
             ?.apply { setReferenceCounted(false) }
 
-        // Профессиональный эквалайзер KOLIR встроен в звуковой тракт ExoPlayer
-        val eqProcessor = KolirEqAudioProcessor(dspEngine.dsp)
-        val renderersFactory = object : DefaultRenderersFactory(this) {
-            override fun buildAudioSink(
-                context: Context,
-                enableFloatOutput: Boolean,
-                enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink = DefaultAudioSink.Builder(context)
-                .setEnableFloatOutput(enableFloatOutput)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-                .setAudioProcessors(arrayOf(eqProcessor))
-                .build()
-        }
-
         // Сеть для потоков: разрешаем переход http ↔ https при редиректе (многие станции так делают,
         // а по умолчанию ExoPlayer такой редирект считает ошибкой), даём мобильной сети больше времени
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -707,7 +717,8 @@ class PlaybackService : MediaSessionService() {
             .setUserAgent("KOLIR-Player/1.5 (Android)")
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
-        player = ExoPlayer.Builder(this, renderersFactory)
+        // Профессиональный эквалайзер KOLIR встроен в звуковой тракт ExoPlayer
+        player = ExoPlayer.Builder(this, soundGuard.renderersFactory(this, KolirEqAudioProcessor(dspEngine.dsp)))
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(
@@ -718,13 +729,14 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus= */ true
             )
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
         player.repeatMode = Player.REPEAT_MODE_ALL
         crossfadeSec = Crossfade.clampSec(
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getInt(KEY_CROSSFADE, Crossfade.DEFAULT_SEC)
         )
         player.addListener(playerListener)
+        soundGuard.attach(player)
 
         // Media3 добавляет сессию сам, только когда подключается внешний контроллер (гарнитура, Auto).
         // Наш Activity подключается напрямую, поэтому без addSession не было бы ни шторки, ни foreground.
@@ -780,6 +792,7 @@ class PlaybackService : MediaSessionService() {
         releaseTail()
         eqDeviceWatcher?.stop()
         eqDeviceWatcher = null
+        soundGuard.release()
         dspEngine.releaseEffects()
         mediaSession?.run {
             player.removeListener(playerListener)

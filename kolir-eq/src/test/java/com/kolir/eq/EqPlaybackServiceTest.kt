@@ -3,6 +3,8 @@ package com.kolir.eq
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Looper
@@ -21,6 +23,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.AudioDeviceInfoBuilder
+import org.robolectric.util.ReflectionHelpers
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -91,6 +95,27 @@ class EqPlaybackServiceTest {
             app.sendBroadcast(Intent(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
             !service.playRequested
         }
+    }
+
+    /** Robolectric зовёт подписчиков прямо из теста, а Media3 ждёт свой поток: сообщаем только нашему наблюдателю. */
+    private fun outputs(vararg devices: AudioDeviceInfo) {
+        val audio = shadowOf(app.getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+        audio.setOutputDevices(devices.toList())
+        ReflectionHelpers.getField<Set<AudioDeviceCallback>>(audio, "audioDeviceCallbacks")
+            .filter { it.javaClass.name.startsWith("com.kolir") }
+            .forEach { it.onAudioDevicesAdded(devices) }
+    }
+
+    @Test
+    fun continuesWhenBluetoothComesBack() {
+        val buds = AudioDeviceInfoBuilder.newBuilder().setType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP).build()
+        outputs(buds)
+        pausesWhenHeadphonesAreUnplugged()
+        outputs()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        assertFalse(service.playRequested)
+        outputs(buds)
+        waitFor("продолжение") { service.playRequested }
     }
 
     @Test

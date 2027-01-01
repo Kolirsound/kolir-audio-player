@@ -122,11 +122,27 @@ class BiquadState {
     private var z1 = 0.0
     private var z2 = 0.0
 
-    fun process(x: Double, c: BiquadCoefficients): Double {
-        val y = c.b0 * x + z1
-        z1 = c.b1 * x - c.a1 * y + z2
-        z2 = c.b2 * x - c.a2 * y
-        return y
+    /**
+     * Фильтрует первые [n] отсчётов [line] на месте. Коэффициенты и память фильтра лежат в локальных
+     * переменных, поэтому в цикле нет ни одного вызова: на слабом телефоне это в разы дешевле.
+     */
+    fun process(line: DoubleArray, n: Int, c: BiquadCoefficients) {
+        val b0 = c.b0
+        val b1 = c.b1
+        val b2 = c.b2
+        val a1 = c.a1
+        val a2 = c.a2
+        var s1 = z1
+        var s2 = z2
+        for (i in 0 until n) {
+            val x = line[i]
+            val y = b0 * x + s1
+            s1 = b1 * x - a1 * y + s2
+            s2 = b2 * x - a2 * y
+            line[i] = y
+        }
+        z1 = s1
+        z2 = s2
     }
 
     fun reset() {

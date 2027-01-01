@@ -97,5 +97,14 @@
             </intent-filter>
         </service>
 
+        <!-- Кнопка Play на наушниках, когда плеер закрыт -->
+        <receiver
+            android:name="com.kolir.player.HeadsetButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>

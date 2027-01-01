@@ -12,6 +12,7 @@ import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -114,6 +115,49 @@ class ProEqTest {
         )
         val out = run(dsp, 1000.0, 0.25, 40)
         assertEquals(6.0, rmsDb(out) - reference, 0.25)
+    }
+
+    /** Полосы считаются блоками ради слабых телефонов. Звук обязан остаться таким же, как при счёте по одному отсчёту. */
+    @Test
+    fun blocksSoundTheSameAsSampleBySample() {
+        val frames = 5000
+        val settings = ProEqSettings.flat().copy(
+            bands = ProEqSettings.defaultBands().mapIndexed { i, b -> b.copy(enabled = true, gainDb = if (i % 2 == 0) 4f else -3f) },
+            autoLayerDb = List(ProEqSettings.AUTO_LAYER_FREQS.size) { 1.5f },
+            preampDb = -9f, autoGain = false, limiterEnabled = false
+        )
+        val random = java.util.Random(1)
+        val input = FloatArray(frames * 2) { random.nextFloat() - 0.5f }
+
+        val filters = settings.activeFilters(fs)
+        assertEquals("работают все полосы", ProEqSettings.BAND_COUNT + 5, filters.size)
+        val expected = FloatArray(input.size)
+        for (ch in 0 until 2) {
+            val memory = Array(filters.size) { DoubleArray(2) }
+            for (f in 0 until frames) {
+                var v = input[f * 2 + ch] * 10.0.pow(-9 / 20.0)
+                filters.forEachIndexed { i, c ->
+                    val y = c.b0 * v + memory[i][0]
+                    memory[i][0] = c.b1 * v - c.a1 * y + memory[i][1]
+                    memory[i][1] = c.b2 * v - c.a2 * y
+                    v = y
+                }
+                expected[f * 2 + ch] = v.toFloat()
+            }
+        }
+
+        for (chunk in listOf(1, 31, frames)) {
+            val dsp = ProEqDsp().apply { setSettings(settings); configure(48000, 2) }
+            val out = ArrayList<Float>()
+            input.asList().chunked(chunk * 2).forEach { part ->
+                val buf = part.toFloatArray()
+                dsp.process(buf, buf.size / 2)
+                out += buf.asList()
+            }
+            // Выключенный лимитер всё равно задерживает звук на своё упреждение
+            val late = dsp.latencyFrames * 2
+            for (i in 0 until input.size - late) assertEquals("куски по $chunk, отсчёт $i", expected[i], out[i + late], 1e-6f)
+        }
     }
 
     @Test
