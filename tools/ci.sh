@@ -100,7 +100,7 @@ cmd="${1:-check}"; shift || true
 case "$cmd" in
   check)
     branch="${1:-$(current_branch)}"
-    sha=$(git rev-parse "origin/$branch" 2>/dev/null || git rev-parse HEAD)
+    sha=$(git rev-parse -q --verify "origin/$branch^{commit}" || git rev-parse HEAD)
     run=$(wait_for_sha_run "$branch" "$sha")
     wait_run "$run"
     report "$run"
