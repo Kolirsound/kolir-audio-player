@@ -75,6 +75,8 @@ class AudioDspEngine(context: Context) {
 
     var onSpectrumUpdated: ((FloatArray) -> Unit)? = null
     var onStateChanged: (() -> Unit)? = null
+    /** Пользователь меняет звук прямо сейчас и ждёт, что услышит это сразу. */
+    var onEdited: (() -> Unit)? = null
 
     init {
         loadPreferences()
@@ -91,6 +93,7 @@ class AudioDspEngine(context: Context) {
         manualOverride = true
         eqSource = EqSource.MANUAL
         applySettings(next, presetName)
+        onEdited?.invoke()
         scheduleSave()
     }
 
@@ -180,6 +183,7 @@ class AudioDspEngine(context: Context) {
         ExternalEqService.setBypass(bypass)
         settings = settings.copy(bypass = bypass)
         dsp.setSettings(settings)
+        onEdited?.invoke()
         notifyStateChanged()
     }
 

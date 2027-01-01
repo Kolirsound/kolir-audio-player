@@ -25,6 +25,10 @@ class PlaybackLog(private val capacity: Int = DEFAULT_CAPACITY) {
         ENDED("КОНЕЦ"),
         PAUSE("ПАУЗА"),
         WATCHDOG("СТОРОЖ"),
+        /** Телефон не успел подать звук: слышно как заикание. */
+        DROPOUT("ЗАИКАНИЕ"),
+        BT_LOST("BT ПРОПАЛ"),
+        BT_BACK("BT ВЕРН."),
         INFO("ИНФО")
     }
 

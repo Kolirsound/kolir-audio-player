@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Общее ядро KOLIR: DSP эквалайзера, пресеты, профили устройств, ключи выходов.
-// Без Media3 и без UI: используется плеером и отдельным приложением KOLIR EQ.
+// Общее ядро KOLIR: DSP эквалайзера, пресеты, профили устройств, ключи выходов, ровный звук в Bluetooth.
+// Без UI: используется плеером и отдельным приложением KOLIR EQ.
 android {
     namespace = "com.kolir.shared"
     compileSdk = 35
@@ -24,6 +24,7 @@ android {
 }
 
 dependencies {
-    // Процессор эквалайзера встраивается в ExoPlayer: нужны только общие классы Media3, не плеер целиком
     api("androidx.media3:media3-common:1.8.1")
+    // Звуковой выход ExoPlayer: запас звука и продолжение после обрыва Bluetooth одинаковы в обоих приложениях
+    implementation("androidx.media3:media3-exoplayer:1.8.1")
 }

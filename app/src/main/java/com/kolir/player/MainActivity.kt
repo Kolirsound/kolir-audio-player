@@ -1766,7 +1766,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             .show()
     }
 
-    /** Настройки батареи, совет для марки телефона и согласие на отчёты об обрывах. */
+    /** Настройки батареи, совет для марки телефона, продолжение после обрыва Bluetooth и согласие на отчёты. */
     private fun showBackgroundDialog() {
         val service = playbackService ?: return
         val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
@@ -1778,6 +1778,16 @@ class MainActivity : Activity(), PlaybackService.Listener {
             text = BackgroundGuide.status(service.isBatteryExempt(), pm.isPowerSaveMode) +
                 "\n\n" + BackgroundGuide.tip(Build.MANUFACTURER)
             textSize = 14f
+        })
+        body.addView(android.widget.CheckBox(this).apply {
+            text = "Продолжать музыку, когда Bluetooth пропал и снова подключился (ждём до 5 минут)"
+            textSize = 13f
+            isChecked = service.soundGuard.resumeEnabled
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+            setOnCheckedChangeListener { _, on -> service.soundGuard.resumeEnabled = on }
         })
         body.addView(android.widget.CheckBox(this).apply {
             text = "Отправлять KOLAB отчёты об обрывах: адрес сервера станции, вид и длительность сбоя, тип сети, " +

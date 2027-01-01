@@ -46,6 +46,10 @@ object EqDeviceKey {
         }
     }
 
+    /** Bluetooth-выход, в который идёт музыка, а не только звонки. */
+    fun isBluetoothMusic(type: Int): Boolean =
+        type == TYPE_BLUETOOTH_A2DP || type == TYPE_HEARING_AID || type == TYPE_BLE_HEADSET || type == TYPE_BLE_SPEAKER
+
     /**
      * Выбирает активное устройство из списка выходов. Внешний выход важнее встроенного динамика:
      * если он подключён, профиль берётся от него. Если ничего не подходит, возвращает null.

@@ -16,10 +16,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.kolir.player.EqDeviceWatcher
@@ -29,6 +26,7 @@ import com.kolir.player.EqResolution
 import com.kolir.player.KolirEqAudioProcessor
 import com.kolir.player.ProEqDsp
 import com.kolir.player.ProEqSettings
+import com.kolir.player.SoundGuard
 
 /**
  * Плеер и эквалайзер KOLIR EQ. Живут в сервисе, а не в экране, поэтому музыка не обрывается
@@ -60,6 +58,7 @@ class EqPlaybackService : MediaSessionService() {
 
     private lateinit var player: ExoPlayer
     private lateinit var watcher: EqDeviceWatcher
+    private lateinit var soundGuard: SoundGuard
     private var session: MediaSession? = null
 
     /** Экран подписывается, пока открыт. */
@@ -86,7 +85,8 @@ class EqPlaybackService : MediaSessionService() {
         profiles = EqProfileCodec.decode(prefs.getString(KEY_PROFILES, null))
         manual = ProEqSettings.fromJson(prefs.getString(KEY_MANUAL, null))
 
-        player = ExoPlayer.Builder(this, renderersFactory())
+        soundGuard = SoundGuard(this)
+        player = ExoPlayer.Builder(this, soundGuard.renderersFactory(this, KolirEqAudioProcessor(dsp)))
             .setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(),
                 /* handleAudioFocus= */ true
@@ -107,6 +107,7 @@ class EqPlaybackService : MediaSessionService() {
                 onError?.invoke("Файл не играет: ${error.errorCodeName}")
             }
         })
+        soundGuard.attach(player)
 
         val openApp = PendingIntent.getActivity(
             this, 0, Intent(this, EqActivity::class.java), PendingIntent.FLAG_IMMUTABLE
@@ -120,6 +121,7 @@ class EqPlaybackService : MediaSessionService() {
         watcher = EqDeviceWatcher(this) { key ->
             deviceKey = key
             applyResolution()
+            soundGuard.onDevice(key)
         }
         watcher.start()
     }
@@ -132,22 +134,11 @@ class EqPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         savePosition()
         watcher.stop()
+        soundGuard.release()
         session?.release()
         session = null
         player.release()
         super.onDestroy()
-    }
-
-    private fun renderersFactory() = object : DefaultRenderersFactory(this) {
-        override fun buildAudioSink(
-            context: Context,
-            enableFloatOutput: Boolean,
-            enableAudioTrackPlaybackParams: Boolean
-        ): AudioSink = DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(enableFloatOutput)
-            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf(KolirEqAudioProcessor(dsp)))
-            .build()
     }
 
     // ==================== ФАЙЛ ====================
@@ -203,6 +194,7 @@ class EqPlaybackService : MediaSessionService() {
     }
 
     fun choosePreset(settings: ProEqSettings) {
+        soundGuard.onEqualizerTouched()
         manual = settings
         prefs.edit().putString(KEY_MANUAL, settings.toJson()).apply()
         applyResolution()
@@ -226,6 +218,7 @@ class EqPlaybackService : MediaSessionService() {
     }
 
     fun resetToProfile() {
+        soundGuard.onEqualizerTouched()
         manual = null
         prefs.edit().remove(KEY_MANUAL).apply()
         applyResolution()
