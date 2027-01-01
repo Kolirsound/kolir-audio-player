@@ -13,11 +13,22 @@ import java.nio.ByteOrder
  * Встраивает [ProEqDsp] в звуковой тракт ExoPlayer. Обработка идёт в приложении до AudioTrack,
  * поэтому эквалайзер звучит одинаково на любом телефоне, не зависит от системных эффектов
  * и его хватает на 16-бит и float PCM.
+ *
+ * Лимитер задерживает звук на [ProEqDsp.latencyFrames]. Эта задержка здесь скрыта: первые пустые кадры
+ * отбрасываются, а конец трека дочитывается из лимитера. Поэтому на выходе ровно столько кадров, сколько
+ * на входе, и треки без паузы стыкуются без щелчка.
  */
 @OptIn(UnstableApi::class)
 class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
 
     private var floatBuf = FloatArray(0)
+
+    /** Формат, на который настроен [dsp]: он меняется позже, чем ExoPlayer сообщает о новом. */
+    private var dspFormat = AudioProcessor.AudioFormat.NOT_SET
+    /** Сколько ещё кадров задержки отбросить с начала. */
+    private var skipFrames = 0
+    /** Вход закончился, но в лимитере остались последние кадры. */
+    private var tailPending = false
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val enc = inputAudioFormat.encoding
@@ -27,7 +38,7 @@ class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
         if (inputAudioFormat.channelCount !in 1..8) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
-        dsp.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+        // Сам dsp перенастраивается в onFlush: сейчас в нём ещё доигрывает предыдущий трек
         return inputAudioFormat
     }
 
@@ -54,13 +65,25 @@ class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
         inputBuffer.position(inputBuffer.limit())
         inputBuffer.order(originalOrder)
 
-        dsp.process(floatBuf, frames)
+        processAndOutput(frames)
+    }
 
-        val out = replaceOutputBuffer(usable * bytesPerSample)
+    /** Обрабатывает [frames] кадров из [floatBuf] и отдаёт их, кроме кадров начальной задержки. */
+    private fun processAndOutput(frames: Int) {
+        dsp.process(floatBuf, frames)
+        val skipped = minOf(skipFrames, frames)
+        skipFrames -= skipped
+        if (skipped == frames) return
+
+        val channels = inputAudioFormat.channelCount
+        val isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        val from = skipped * channels
+        val to = frames * channels
+        val out = replaceOutputBuffer((to - from) * (if (isFloat) 4 else 2))
         if (isFloat) {
-            for (i in 0 until usable) out.putFloat(floatBuf[i])
+            for (i in from until to) out.putFloat(floatBuf[i])
         } else {
-            for (i in 0 until usable) {
+            for (i in from until to) {
                 val v = (floatBuf[i] * 32767f).toInt().coerceIn(-32768, 32767)
                 out.putShort(v.toShort())
             }
@@ -68,12 +91,44 @@ class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
         out.flip()
     }
 
+    override fun onQueueEndOfStream() {
+        tailPending = true
+    }
+
+    /**
+     * Хвост отдаётся здесь, а не в [onQueueEndOfStream]: к этому моменту прежний буфер уже прочитан
+     * и его можно занять (так же устроен TrimmingAudioProcessor в Media3).
+     */
+    override fun getOutput(): ByteBuffer {
+        if (tailPending && super.isEnded()) {
+            tailPending = false
+            val frames = dsp.latencyFrames
+            val samples = frames * inputAudioFormat.channelCount
+            if (floatBuf.size < samples) floatBuf = FloatArray(samples)
+            floatBuf.fill(0f, 0, samples)
+            processAndOutput(frames)
+        }
+        return super.getOutput()
+    }
+
+    override fun isEnded(): Boolean = !tailPending && super.isEnded()
+
     override fun onFlush() {
         // Перемотка или смена трека: память фильтров и задержка лимитера очищаются
-        dsp.reset()
+        if (inputAudioFormat != dspFormat) {
+            dspFormat = inputAudioFormat
+            dsp.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+        } else {
+            dsp.reset()
+        }
+        skipFrames = dsp.latencyFrames
+        tailPending = false
     }
 
     override fun onReset() {
         dsp.reset()
+        dspFormat = AudioProcessor.AudioFormat.NOT_SET
+        skipFrames = 0
+        tailPending = false
     }
 }

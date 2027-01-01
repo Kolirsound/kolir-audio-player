@@ -2,6 +2,7 @@
 package com.kolir.player
 
 import android.util.Log
+import com.kolir.player.KolabRadio.Companion.str
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -61,18 +62,18 @@ class RadioCatalog(
             val seen = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url_resolved", "").ifBlank { o.optString("url", "") }.trim()
+                val url = o.str("url_resolved").ifBlank { o.str("url") }.trim()
                 if (!url.startsWith("http://") && !url.startsWith("https://")) continue
-                val uuid = o.optString("stationuuid", url)
+                val uuid = o.str("stationuuid").ifBlank { url }
                 if (!seen.add(uuid)) continue
-                val favicon = o.optString("favicon", "").trim()
+                val favicon = o.str("favicon").trim()
                 out += RadioStation(
                     uuid = uuid,
-                    name = o.optString("name", "").trim().ifBlank { "Без названия" },
+                    name = o.str("name").trim().ifBlank { "Без названия" },
                     streamUrl = url,
-                    country = o.optString("country", "").trim(),
-                    tags = o.optString("tags", "").trim(),
-                    codec = o.optString("codec", "").trim(),
+                    country = o.str("country").trim(),
+                    tags = o.str("tags").trim(),
+                    codec = o.str("codec").trim(),
                     bitrate = o.optInt("bitrate", 0),
                     faviconUrl = favicon.takeIf { it.startsWith("https://") || it.startsWith("http://") }
                 )

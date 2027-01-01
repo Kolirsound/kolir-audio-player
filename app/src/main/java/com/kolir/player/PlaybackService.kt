@@ -95,6 +95,8 @@ class PlaybackService : MediaSessionService() {
     var isReconnecting: Boolean = false
         private set
     private var reconnectAttempts: Int = 0
+    /** Сколько файлов подряд не открылось: после полного круга по очереди останавливаемся. */
+    private var failedFilesInRow = 0
     private var pendingReconnect: Runnable? = null
 
     // ==================== ЗАПАС ПОТОКА ====================
@@ -534,6 +536,7 @@ class PlaybackService : MediaSessionService() {
             if (!isPlaying && fading && player.playbackState != Player.STATE_BUFFERING) cancelCrossfade()
             scheduleCrossfadeTick()
             if (isPlaying) {
+                failedFilesInRow = 0
                 endReconnect()
                 mainHandler.postDelayed(periodicSave, SAVE_INTERVAL_MS)
             } else {
@@ -633,16 +636,28 @@ class PlaybackService : MediaSessionService() {
             wasReady = false
             stallStartedAt = 0L
             itemStartedAt = now()
+            // Ошибка пришла уже после паузы: ничего не включаем, PLAY подключит заново
+            if (!player.playWhenReady) {
+                outageStartedAt = 0L
+                notifyListener()
+                return
+            }
             if (item?.isStream == true && scheduleStreamReconnect()) {
                 notifyListener()
                 return
             }
             notifyError("Ошибка воспроизведения: ${error.errorCodeName}")
-            // Битый файл не должен останавливать всю очередь: переходим к следующему треку
-            if (item != null && !item.isStream && player.hasNextMediaItem()) {
+            // Битый файл не должен останавливать всю очередь: переходим к следующему треку.
+            // При повторе «следующий» есть всегда, поэтому без счётчика удалённые файлы перебирались бы вечно.
+            if (item == null || item.isStream) return
+            failedFilesInRow++
+            if (failedFilesInRow < player.mediaItemCount && player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
                 player.prepare()
                 player.play()
+            } else {
+                failedFilesInRow = 0
+                player.pause()
             }
         }
 
@@ -867,7 +882,8 @@ class PlaybackService : MediaSessionService() {
             notifyListener()
             return
         }
-        if (player.isPlaying) pause() else resume()
+        // Во время загрузки звука ещё нет, но кнопка должна её остановить
+        if (player.isPlaying || isPreparing) pause() else resume()
     }
 
     fun pause() {

@@ -91,10 +91,11 @@ class KolabRadio(
 
         private fun hostName(o: JSONObject, key: String): String {
             val h = o.optJSONObject(key) ?: return "KOLAB"
-            return h.optString("display_name").ifBlank { "KOLAB" }
+            return h.str("display_name").ifBlank { "KOLAB" }
         }
 
-        private fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key)
+        /** Android отдаёт null из JSON как строку «null», поэтому optString напрямую не вызываем. */
+        internal fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key)
 
         fun parseShows(json: String): List<KolabShow> {
             val arr = JSONArray(json)
