@@ -22,6 +22,7 @@ import java.nio.ByteOrder
 class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
 
     private var floatBuf = FloatArray(0)
+    private var shortBuf = ShortArray(0)
 
     /** Формат, на который настроен [dsp]: он меняется позже, чем ExoPlayer сообщает о новом. */
     private var dspFormat = AudioProcessor.AudioFormat.NOT_SET
@@ -56,10 +57,13 @@ class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
         // PCM в тракте ExoPlayer лежит в порядке байт устройства
         val originalOrder = inputBuffer.order()
         inputBuffer.order(ByteOrder.nativeOrder())
+        // Весь буфер одним чтением: по одному отсчёту это 96 000 вызовов в секунду
         if (isFloat) {
-            for (i in 0 until usable) floatBuf[i] = inputBuffer.getFloat()
+            inputBuffer.asFloatBuffer().get(floatBuf, 0, usable)
         } else {
-            for (i in 0 until usable) floatBuf[i] = inputBuffer.getShort() / 32768f
+            if (shortBuf.size < usable) shortBuf = ShortArray(usable)
+            inputBuffer.asShortBuffer().get(shortBuf, 0, usable)
+            for (i in 0 until usable) floatBuf[i] = shortBuf[i] / 32768f
         }
         // Хвост неполного кадра (на практике не бывает) просто пропускаем
         inputBuffer.position(inputBuffer.limit())
@@ -78,16 +82,20 @@ class KolirEqAudioProcessor(val dsp: ProEqDsp) : BaseAudioProcessor() {
         val channels = inputAudioFormat.channelCount
         val isFloat = inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
         val from = skipped * channels
-        val to = frames * channels
-        val out = replaceOutputBuffer((to - from) * (if (isFloat) 4 else 2))
+        val count = (frames - skipped) * channels
+        val bytes = count * (if (isFloat) 4 else 2)
+        val out = replaceOutputBuffer(bytes)
         if (isFloat) {
-            for (i in from until to) out.putFloat(floatBuf[i])
+            out.asFloatBuffer().put(floatBuf, from, count)
         } else {
-            for (i in from until to) {
-                val v = (floatBuf[i] * 32767f).toInt().coerceIn(-32768, 32767)
-                out.putShort(v.toShort())
+            if (shortBuf.size < count) shortBuf = ShortArray(count)
+            for (i in 0 until count) {
+                val v = (floatBuf[from + i] * 32767f).toInt()
+                shortBuf[i] = (if (v > 32767) 32767 else if (v < -32768) -32768 else v).toShort()
             }
+            out.asShortBuffer().put(shortBuf, 0, count)
         }
+        out.position(bytes)
         out.flip()
     }
 
