@@ -29,6 +29,12 @@ jobs:
       - name: Unit tests
         run: ./gradlew testDebugUnitTest
 
+      - name: Test summary
+        # Строка KOLIR-TESTS в логе и таблица в сводке прогона: tools/ci.sh читает их отсюда.
+        # Падает, если тестов 0, чтобы «зелёная» сборка без тестов не прошла незамеченной.
+        if: always()
+        run: python3 tools/test-summary.py .
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug
 
